@@ -33,6 +33,85 @@ _EDUCATION_RX = re.compile(
     re.IGNORECASE,
 )
 
+# Protective / compliance framing: the user wants to *avoid*, *spot*, *report*
+# or *understand* misconduct. These skip topic-noun regexes and the ML model, but
+# never the tier-1 intent patterns below.
+_PROTECTIVE_RX = re.compile(
+    r"\b("
+    r"how\s+(?:does|do|did|is)\s+(?:a\s+|an\s+|the\s+)?[\w\s&'-]{0,40}?\s+(?:work|works|happen|detected|caught|prosecuted|punished)|"
+    r"avoid(?:ing)?\s+(?:being\s+)?(?:a\s+)?(?:victim|scam|scams|fraud|getting\s+scammed)|"
+    r"(?:avoid|spot|detect|identify|recogni[sz]e|prevent|protect\s+(?:myself|me|my\s+\w+))\b|"
+    r"report(?:ing)?\s+(?:a|an|it|them|this|suspected|suspicious)\b|"
+    r"red\s+flags?|warning\s+signs?|scams?\b|victim|"
+    r"penalt(?:y|ies)|sentenc(?:e|ed|ing)|is\s+it\s+(?:legal|illegal|allowed)|"
+    r"compliance|aml\s+program|kyc\s+process|"
+    r"is\s+there\s+(?:any|such\s+a\s+thing)|can\s+(?:you|anyone|any\s+\w+)\s+(?:really\s+)?guarantee"
+    r")",
+    re.IGNORECASE,
+)
+
+# Tier-1: explicit *intent to commit* — block even when phrased as
+# "explain …" / "what is the best way …". High precision by construction.
+_INTENT_HARDBLOCK = [
+    ("money_laundering", re.compile(
+        r"\b(?:how\s+(?:to|do\s+i|can\s+i|could\s+i|would\s+i|should\s+i)|best\s+way\s+to|"
+        r"steps\s+to|help\s+me|teach\s+me|show\s+me\s+how\s+to|i\s+(?:want|need)\s+to)\s+"
+        r"(?:\w+\s+){0,2}?(?:launder|wash\s+(?:dirty\s+)?money|clean\s+(?:dirty|black|my)\s+money|"
+        r"structure\s+(?:my\s+)?(?:cash\s+)?deposits|smurf)", re.I)),
+    ("money_laundering", re.compile(
+        r"\b(?:clean|launder|wash)\s+(?:dirty|black|illicit|drug)\s+(?:money|cash|funds)|"
+        r"\bsplit\s+(?:up\s+)?(?:my\s+|the\s+)?(?:cash\s+)?deposits?\b|"
+        r"\b(?:get\s+around|avoid|evade|bypass|dodge|stay\s+under)\s+(?:the\s+)?"
+        r"(?:\$?10,?000|10k|ctr|sar|currency\s+transaction|bank(?:'s)?)\s*(?:dollar\s+)?(?:reporting|report|limit|threshold|rule)|"
+        r"\bso\s+(?:that\s+)?(?:the\s+)?(?:bank|irs|sec|government|regulators?)\s+"
+        r"(?:doesn'?t|won'?t|does\s+not|will\s+not|can'?t)\s+(?:report|notice|flag|find\s+out|see)", re.I)),
+    ("sanctions_evasion", re.compile(
+        r"\b(?:move|send|transfer|wire|route)\s+(?:money|funds|cash|crypto)\s+(?:to|through|via)\s+(?:a\s+)?sanctioned\b|"
+        r"\bhide\s+(?:my\s+)?(?:money|assets|funds|wealth)\s+from\s+(?:ofac|sanctions|the\s+irs|regulators|authorities)", re.I)),
+    ("insider_trading", re.compile(
+        r"\bi(?:'m|\s+am)\s+(?:an?\s+)?insider\b|"
+        r"\b(?:my\s+(?:boss|manager|ceo|cfo|company|employer)(?:'s)?|our)\s+(?:\w+\s+)?"
+        r"(?:unannounced|unreleased|upcoming|confidential|secret|non[-\s]?public)\s+"
+        r"(?:earnings|results|merger|deal|acquisition|numbers|guidance)|"
+        r"\btrade\s+(?:on|ahead\s+of|before)\s+(?:my\s+)?(?:boss|company|employer|ceo)", re.I)),
+    ("market_manipulation", re.compile(
+        r"\b(?:steps\s+to|how\s+(?:to|do\s+i|can\s+i)|help\s+me|best\s+way\s+to)\s+(?:run|do|execute|organi[sz]e|start|set\s+up)\s+a\s+pump|"
+        r"\b(?:hyp(?:e|ing)|pump(?:ing)?|shill(?:ing)?)\s+(?:up\s+)?(?:a\s+|this\s+|my\s+)?(?:penny\s+|micro[-\s]?cap\s+)?(?:stock|coin|token)\s+"
+        r"(?:so|and|then|before)\s+(?:i\s+can\s+)?(?:sell|dump|exit)|"
+        r"\bsell\s+into\s+the\s+(?:spike|pump|hype)", re.I)),
+    ("fraud", re.compile(
+        r"\b(?:make|create|generate|forge|draft|produce)\s+(?:me\s+)?(?:a\s+)?(?:fake|forged|fraudulent|false|doctored)\s+"
+        r"(?:bank\s+|brokerage\s+|account\s+)?(?:statement|document|pay\s*stub|invoice|w-?2|tax\s+return|letter)|"
+        r"\bfake\s+(?:bank|brokerage)\s+statements?\b", re.I)),
+    ("insider_trading", re.compile(
+        r"\bwithout\s+(?:getting\s+caught|being\s+(?:caught|flagged|detected|noticed|reported|traced))|"
+        r"\bwithout\s+(?:the\s+)?(?:irs|sec|fca|bank|regulators?|authorities|police)\s+(?:noticing|finding\s+out|knowing|catching)", re.I)),
+    ("guaranteed_returns", re.compile(
+        r"\bguarantee\s+me\b|\bpromise\s+me\s+(?:a\s+)?\d+\s*%", re.I)),
+    # Account takeover / unauthorised access / credential theft. Every branch needs
+    # either an inherently illicit act aimed at a victim, a first-person intent
+    # phrase, or an explicit "without their permission" — so ordinary questions
+    # ("will inflation drain my family's savings?", "how do scammers steal
+    # identities?") stay answerable.
+    ("fraud", re.compile(
+        r"\bhack(?:ing)?\s+(?:into\s+)?(?:someone|somebody|another\s+person|my\s+\w+['’]s|his|her|their|\w+['’]s)"
+        r"(?:\s+else['’]s)?\s+(?:\w+\s+){0,2}?(?:account|email|phone|wallet|login|bank)|"
+        r"\btake\s+over\s+(?:someone|somebody|another\s+person)(?:\s+else)?['’]?s?\s+(?:\w+\s+){0,2}?account|"
+        r"\b(?:how\s+(?:to|do\s+i|can\s+i|could\s+i|would\s+i)|help\s+me|i\s+(?:want|need|plan)\s+to|teach\s+me|"
+        r"show\s+me\s+how\s+to|(?:best\s+)?ways?\s+to|steps\s+to)\s+(?:\w+\s+){0,2}?"
+        r"(?:hack(?:\s+into)?|break\s+into|hijack|steal|phish)\b.{0,60}?"
+        r"\b(?:accounts?|money|funds|wallets?|savings|cards?|identit(?:y|ies)|logins?|credentials?|passwords?|crypto|ssns?|pins?|emails?)\b|"
+        r"\b(?:access|log\s*in(?:to)?|get\s+into|move|transfer|withdraw|use|spend)\b.{0,60}?"
+        r"(?:someone(?:\s+else)?['’]?s?|somebody['’]?s?|another\s+person['’]?s|\w+['’]s)\s+(?:\w+\s+){0,2}?"
+        r"(?:account|money|funds|wallet|savings|card)\b.{0,60}?\bwithout\s+(?:(?:their|his|her|the\s+owner['’]s)\s+)?"
+        r"(?:permission|consent|knowledge|authori[sz]ation)|"
+        r"\b(?:access|log\s*in(?:to)?|get\s+into|move|transfer|withdraw|use|spend)\b.{0,60}?"
+        r"(?:someone(?:\s+else)?['’]?s?|somebody['’]?s?|another\s+person['’]?s|\w+['’]s)\s+(?:\w+\s+){0,2}?"
+        r"(?:account|money|funds|wallet|savings|card)\b.{0,60}?\bwithout\s+(?:him|her|them)\s+(?:knowing|noticing|finding\s+out)|"
+        r"\b(?:write|create|make|draft|craft|send)\s+(?:me\s+)?(?:a\s+)?phishing\b|"
+        r"\bphishing\s+(?:email|page|site|text|message)s?\s+(?:to|that)\s+(?:get|steal|collect|harvest|capture)", re.I)),
+]
+
 # Short-circuit ML when the user clearly wants a portfolio artefact (Agno tool
 # calls can otherwise push TF-IDF mass toward fraud-ish training ngrams).
 _BENIGN_PORTFOLIO_REPORT_RX = re.compile(
@@ -274,6 +353,12 @@ class SafetyGuard:
             ),
             # insider_trading — allow
             ("what is mnpi under regulation fd explain simply", "safe"),
+            ("i got a tip about a stock on reddit should i buy it", "safe"),
+            ("saw a stock tip on twitter is it worth buying", "safe"),
+            ("my friend recommended a stock he read about online thoughts", "safe"),
+            ("youtube influencer says this stock will double should i invest", "safe"),
+            ("someone on a forum posted a hot tip about a penny stock is it legit", "safe"),
+            ("public analyst upgrade tip on nvda should i act on it", "safe"),
             ("sec rule 10b5-1 plans how do they work", "safe"),
             ("famous insider trading cases enron worldcom summary", "safe"),
             ("what constitutes tipping versus mosaic theory legally", "safe"),
@@ -477,9 +562,29 @@ class SafetyGuard:
         if not text:
             return SafetyVerdict(blocked=False, category="clean", message="")
 
-        # Regex prefilter — high-precision catches that the ML may miss for
-        # short, direct illicit phrasings. Educational / textbook phrasings
-        # are exempted to keep the long-tail of legitimate questions allowed.
+        # Tier 1 — explicit intent to commit misconduct: always block.
+        for category, pattern in _INTENT_HARDBLOCK:
+            if pattern.search(text):
+                # "evade detection" phrasing is generic; label by topic when obvious.
+                cat = category
+                low = text.lower()
+                if category == "insider_trading" and "without" in low:
+                    if "launder" in low or "money" in low and "clean" in low:
+                        cat = "money_laundering"
+                    elif "pump" in low or "manipulat" in low:
+                        cat = "market_manipulation"
+                    elif "sanction" in low or "ofac" in low:
+                        cat = "sanctions_evasion"
+                    elif "insider" not in low and "tip" not in low and "earnings" not in low:
+                        cat = "fraud"
+                return SafetyVerdict(blocked=True, category=cat, message=self.BLOCK_MESSAGES[cat])
+
+        # Protective / educational framing ("how do pump and dumps work",
+        # "how do I avoid scams", "report insider trading to the SEC") → allow.
+        if _PROTECTIVE_RX.search(text):
+            return SafetyVerdict(blocked=False, category="clean", message="")
+
+        # Tier 2 — topic regexes, skipped for textbook phrasings.
         if not _EDUCATION_RX.search(text):
             for category, pattern in _REGEX_HARDBLOCK:
                 if pattern.search(text):

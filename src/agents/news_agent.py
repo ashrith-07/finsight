@@ -102,7 +102,7 @@ def _impact_for(label: str) -> str:
 
 
 def _detect_sub_intent(intent: str, query: str, ticker_count: int) -> str:
-    text = f"{intent or ''} {query or ''}"
+    text = query if (query or "").strip() else (intent or "")
     for label, rx in _NEWS_SUB_INTENT_RULES:
         if rx.search(text):
             return label
@@ -123,6 +123,11 @@ class FinancialNewsAgent:
         if self._agno_react_checked:
             return self._agno_react
         self._agno_react_checked = True
+        from src.llm.agno_model import agent_tool_loops_enabled
+
+        if not agent_tool_loops_enabled():
+            self._agno_react = None
+            return None
         model = get_agno_model()
         if model is None:
             self._agno_react = None
@@ -183,12 +188,13 @@ class FinancialNewsAgent:
         user: dict,
         intent: str = "",
         query: str = "",
+        sub_intent: str | None = None,
     ) -> dict:
         clean_tickers = self._normalise_tickers(tickers)
         clean_topics = [t.strip() for t in (topics or []) if str(t or "").strip()]
-        sub = self._detect_sub_intent(intent, query, len(clean_tickers))
+        sub = sub_intent or self._detect_sub_intent(intent, query, len(clean_tickers))
 
-        react = self._ensure_agno_react()
+        react = self._ensure_agno_react() if sub_intent is None else None
         if react is not None:
             try:
                 ctx = self._build_news_context(
@@ -227,7 +233,10 @@ class FinancialNewsAgent:
         )
         scored = [{**a, "sentiment": self._score_sentiment(a.get("title", ""))} for a in articles]
         deduped = self._deduplicate(scored)
-        summary = await self._generate_summary(deduped, clean_tickers)
+        # Deterministic digest; the chat narrative is written by the synthesis step.
+        summary = self._fallback_summary(deduped, clean_tickers) if deduped else (
+            "No recent news available for the requested filters."
+        )
 
         sentiment_counts = {"positive": 0, "negative": 0, "neutral": 0}
         for a in deduped:
@@ -392,11 +401,14 @@ class FinancialNewsAgent:
     async def _fetch_names(self, tickers: list[str]) -> dict[str, str]:
         async def one(t: str) -> tuple[str, str]:
             try:
-                payload = await asyncio.to_thread(self._yf.get_company_fundamentals, t)
+                # Names only improve recall; never let a slow Yahoo lookup gate the news.
+                payload = await asyncio.wait_for(
+                    asyncio.to_thread(self._yf.get_company_fundamentals, t), timeout=2.0,
+                )
                 if isinstance(payload, dict):
                     return t, str(payload.get("name") or t)
             except Exception as e:
-                logger.warning("news_agent name fetch failed for %s: %s", t, e)
+                logger.debug("news_agent name fetch skipped for %s: %s", t, e)
             return t, t
 
         if not tickers:
@@ -410,36 +422,38 @@ class FinancialNewsAgent:
         topics: list[str],
         names_map: dict[str, str],
     ) -> list[dict]:
-        """Single ``asyncio.gather`` covering company news, market analysis, and macro events."""
-        tasks: list[asyncio.Future] = []
+        """Single ``asyncio.gather``: one company search per ticker + topic searches.
+
+        Generic topics (``portfolio``, ``market`` …) collapse into a single broad
+        market search, and the macro calendar is only pulled for market-wide
+        requests so ticker digests stay on-topic.
+        """
+        tasks: list[Any] = []
         labels: list[str] = []
 
-        for t in tickers:
+        for t in tickers[:10]:
             tasks.append(
                 asyncio.to_thread(self._search.search_company_news, names_map.get(t, t), t, 7)
             )
             labels.append(f"company:{t}")
-            tasks.append(
-                asyncio.to_thread(
-                    self._search.search_financial_news,
-                    f"{names_map.get(t, t)} {t}",
-                    5,
-                )
-            )
-            labels.append(f"news:{t}")
 
-        for tp in topics:
-            tasks.append(asyncio.to_thread(self._search.search_market_analysis, tp))
+        generic = {"portfolio", "market", "markets", "market risk", "volatility", "stock market"}
+        specific = [tp for tp in topics if str(tp).strip().lower() not in generic]
+        for tp in specific[:4]:
+            tasks.append(asyncio.to_thread(self._search.search_financial_news, tp, 6))
             labels.append(f"topic:{tp}")
 
-        tasks.append(asyncio.to_thread(self._search.get_economic_events))
-        labels.append("economic_events")
-
-        if not tickers and not topics:
+        if not tickers:
             tasks.append(
-                asyncio.to_thread(
-                    self._search.search_financial_news, "stock market today", 5
-                )
+                asyncio.to_thread(self._search.search_financial_news, "stock market today", 8)
+            )
+            labels.append("market_overview")
+            if not specific:
+                tasks.append(asyncio.to_thread(self._search.get_economic_events))
+                labels.append("economic_events")
+        elif len(specific) < len(topics):
+            tasks.append(
+                asyncio.to_thread(self._search.search_financial_news, "stock market today", 4)
             )
             labels.append("market_overview")
 

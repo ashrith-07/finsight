@@ -56,15 +56,18 @@ class _ObsList(BaseModel):
 
 
 _TICKER_RX = re.compile(r"\b[A-Z]{1,5}(?:\.[A-Z]{1,2})?\b")
+# Short words after "risk of …" that are clearly not tickers.
+_NOT_TICKER = r"(?:my|a|an|the|our|this|that|it|me|us|all|each|any|being|loss|market|stock|stocks|crash)\b"
 _RISK_SUB_INTENT_RULES: list[tuple[str, re.Pattern[str]]] = [
     # ``[A-Za-z]{1,5}`` lets the regex stay case-insensitive while still acting
     # as a ticker proxy; the actual ticker resolution happens in
     # ``_extract_focus_ticker`` which checks against held positions.
     ("single_stock_risk", re.compile(
-        r"\b(single[\s-]?stock|risk\s+(of|for)\s+[A-Za-z]{1,5}|"
-        r"just\s+[A-Za-z]{1,5}\s+risk|how\s+risky\s+is\s+[A-Za-z]{1,5})\b", re.I)),
+        r"\b(single[\s-]?stock|risk\s+(of|for)\s+(?!" + _NOT_TICKER + r")[A-Za-z]{1,5}|"
+        r"just\s+(?!" + _NOT_TICKER + r")[A-Za-z]{1,5}\s+risk|how\s+risky\s+is\s+(?!" + _NOT_TICKER + r")[A-Za-z]{1,5})\b", re.I)),
     ("volatility_analysis", re.compile(
-        r"\b(volatil\w*|beta\w*|standard\s+deviation|bollinger|swings?|"
+        r"\b(volatil\w*|beta\w*|standard\s+deviation|bollinger|swings?|riskiest|"
+        r"most\s+risky|which\s+(?:of\s+my\s+)?(?:holdings?|stocks?|positions?)\s+(?:is|are)\s+(?:the\s+)?(?:most\s+)?risk\w*|"
         r"how\s+much\s+do\s+(my|these)\s+stocks?\s+move)\b", re.I)),
     ("correlation", re.compile(
         r"\b(correlat\w*|move\s+together|tied\s+to|relationship\s+between)\b", re.I)),
@@ -76,7 +79,7 @@ _RISK_SUB_INTENT_RULES: list[tuple[str, re.Pattern[str]]] = [
 
 
 def _detect_sub_intent(intent: str, query: str) -> str:
-    text = f"{intent or ''} {query or ''}"
+    text = query if (query or "").strip() else (intent or "")
     for label, rx in _RISK_SUB_INTENT_RULES:
         if rx.search(text):
             return label
@@ -92,6 +95,34 @@ def _extract_focus_ticker(text: str, known_tickers: list[str]) -> str | None:
         cand = match.group(0).upper()
         if cand in held:
             return cand
+    return None
+
+
+_SHOCK_RXES = (
+    re.compile(
+        r"\b(?:drop|drops|dropped|fall|falls|fell|crash(?:es)?|declines?|down|tanks?|plunges?|"
+        r"sell[\s-]?off|corrects?|correction)\s+(?:of\s+|by\s+)?(\d{1,2}(?:\.\d+)?)\s*(?:%|percent|pct)",
+        re.I,
+    ),
+    re.compile(
+        r"\b(\d{1,2}(?:\.\d+)?)\s*(?:%|percent|pct)\s+(?:market\s+)?"
+        r"(?:drop|fall|crash|decline|correction|sell[\s-]?off|drawdown|downturn)",
+        re.I,
+    ),
+)
+
+
+def _extract_custom_shock(text: str) -> float | None:
+    """``"what if the market drops 20%"`` → ``-0.20`` (None when no explicit shock)."""
+    for rx in _SHOCK_RXES:
+        m = rx.search(text or "")
+        if m:
+            try:
+                pct = float(m.group(1))
+            except ValueError:
+                continue
+            if 0 < pct < 100:
+                return -pct / 100.0
     return None
 
 
@@ -174,12 +205,14 @@ class RiskAnalysisAgent:
     }
 
     RISK_FREE_RATE = 0.0525
+    MARKET_PROXY = "SPY"
     TRADING_DAYS = 252
     CORR_THRESHOLD = 0.7
 
     def __init__(self, llm: LLMClient) -> None:
         self._llm = llm
         self._yf = yfinance_mcp
+        self._listing_currency: dict[str, str] = {}
         self._agno_react_checked = False
         self._agno_react: Agent | None = None
 
@@ -187,6 +220,11 @@ class RiskAnalysisAgent:
         if self._agno_react_checked:
             return self._agno_react
         self._agno_react_checked = True
+        from src.llm.agno_model import agent_tool_loops_enabled
+
+        if not agent_tool_loops_enabled():
+            self._agno_react = None
+            return None
         model = get_agno_model()
         if model is None:
             self._agno_react = None
@@ -253,6 +291,7 @@ class RiskAnalysisAgent:
         user: dict,
         intent: str = "",
         query: str = "",
+        sub_intent: str | None = None,
     ) -> dict:
         positions = _safe_positions(user)
         currency = str(user.get("base_currency") or "USD").upper()
@@ -260,7 +299,7 @@ class RiskAnalysisAgent:
         if not positions:
             return self._empty_result(currency, reason="no positions on file")
 
-        react = self._ensure_agno_react()
+        react = self._ensure_agno_react() if sub_intent is None else None
         if react is not None:
             try:
                 ctx = self._build_risk_context(user, intent, query)
@@ -271,21 +310,20 @@ class RiskAnalysisAgent:
             except Exception as e:
                 logger.error("Risk Agno react error: %s", e)
 
-        sub = self._detect_sub_intent(intent, query)
+        sub = sub_intent or self._detect_sub_intent(intent, query)
 
         # Compute the shared base once; sub-intents add focused sections.
-        base = await self._compute_base_metrics(user, positions, currency)
+        base = await self._compute_base_metrics(user, positions, currency, f"{query} {intent}")
         if "error" in base:
             return base["error"]
 
         if sub == "single_stock_risk":
-            focus = _extract_focus_ticker(
-                f"{intent} {query}", list(base["weights"].keys())
-            ) or next(iter(base["weights"]), None)
-            if focus is None:
-                base["metrics"]["sub_intent"] = sub
-                return self._finalise(base["metrics"])
-            return await self._single_stock_risk(focus, user, base)
+            # Only drill into a holding the user actually named; otherwise a
+            # generic "risk of …" question gets the full picture.
+            focus = _extract_focus_ticker(f"{intent} {query}", list(base["weights"].keys()))
+            if focus is not None:
+                return await self._single_stock_risk(focus, user, base)
+            sub = "full_risk"
 
         if sub == "volatility_analysis":
             return await self._volatility_analysis(user, base)
@@ -306,13 +344,28 @@ class RiskAnalysisAgent:
         return self._finalise(metrics, observations)
 
     async def _compute_base_metrics(
-        self, user: dict, positions: list[dict], currency: str,
+        self, user: dict, positions: list[dict], currency: str, query: str = "",
     ) -> dict[str, Any]:
+        from src.fx import usd_per_unit
+
         price_history = await self._fetch_all_history(positions)
+        held = {str(p.get("ticker") or "").upper() for p in positions}
+        market = (
+            list(price_history.get(self.MARKET_PROXY) or [])
+            if self.MARKET_PROXY in held
+            else price_history.pop(self.MARKET_PROXY, [])
+        )
         valid = {t: pr for t, pr in price_history.items() if pr and len(pr) >= 30}
         if not valid:
             return {"error": self._empty_result(currency, reason="historical price data unavailable")}
 
+        # All valuations are reported in USD (positions may be EUR / GBP / JPY …).
+        currency = "USD"
+        listing_ccy = self._listing_currency
+        pos_ccy = {str(p.get("ticker") or "").upper(): str(p.get("currency") or "USD").upper() for p in positions}
+        rates = await usd_per_unit(
+            {listing_ccy.get(t) or pos_ccy.get(t, "USD") for t in valid}
+        )
         last_price = {t: pr[-1] for t, pr in valid.items()}
         position_values: dict[str, float] = {}
         for p in positions:
@@ -320,7 +373,8 @@ class RiskAnalysisAgent:
             if t not in last_price:
                 continue
             qty = float(p.get("quantity") or 0.0)
-            position_values[t] = qty * last_price[t]
+            ccy = listing_ccy.get(t) or pos_ccy.get(t, "USD")
+            position_values[t] = position_values.get(t, 0.0) + qty * last_price[t] * rates.get(ccy, 1.0)
 
         portfolio_value = float(sum(position_values.values()))
         if portfolio_value <= 0:
@@ -339,7 +393,13 @@ class RiskAnalysisAgent:
         var_99 = self._compute_var(port_returns, portfolio_value, confidence=0.99)
         max_dd = self._compute_max_drawdown(port_value_series.tolist() if port_value_series.size else [])
         sharpe = self._compute_sharpe(port_returns, self.RISK_FREE_RATE)
-        stress = self._run_stress_tests(portfolio_value, weights)
+        beta = self._compute_beta(port_returns, market)
+        ann_vol = (
+            float(np.std(port_returns, ddof=1) * np.sqrt(self.TRADING_DAYS) * 100.0)
+            if port_returns.size > 5 else None
+        )
+        custom_shock = _extract_custom_shock(query)
+        stress = self._run_stress_tests(portfolio_value, weights, beta, custom_shock)
         correlations = self._compute_correlations(valid)
 
         metrics: dict[str, Any] = {
@@ -350,13 +410,20 @@ class RiskAnalysisAgent:
                 "method": "historical_simulation",
                 "one_day_95": round(var_95, 2),
                 "one_day_99": round(var_99, 2),
+                "one_day_95_pct": round(var_95 / portfolio_value * 100, 2),
+                "one_day_99_pct": round(var_99 / portfolio_value * 100, 2),
             },
             "max_drawdown_pct": round(max_dd, 2),
             "sharpe_ratio_annualised": round(sharpe, 2),
+            "portfolio_beta": round(beta, 2) if beta is not None else None,
+            "annualised_volatility_pct": round(ann_vol, 2) if ann_vol is not None else None,
             "stress_tests": stress,
             "significant_correlations": correlations,
             "lookback_days": int(min((len(pr) for pr in valid.values()), default=0)),
+            "risk_free_rate": self.RISK_FREE_RATE,
         }
+        if custom_shock is not None:
+            metrics["custom_scenario"] = stress[0]
         return {
             "metrics": metrics,
             "weights": weights,
@@ -365,6 +432,20 @@ class RiskAnalysisAgent:
             "valid": valid,
             "returns_by_ticker": returns_by_ticker,
         }
+
+    def _compute_beta(self, port_returns: np.ndarray, market_closes: list[float]) -> float | None:
+        """OLS beta of the portfolio vs ``MARKET_PROXY`` over the aligned window."""
+        if port_returns is None or port_returns.size < 30 or len(market_closes) < 31:
+            return None
+        m = np.array(market_closes, dtype=float)
+        mret = np.diff(m) / m[:-1]
+        n = min(mret.size, port_returns.size)
+        a, b = port_returns[-n:], mret[-n:]
+        var_m = float(np.var(b, ddof=1))
+        if n < 30 or var_m <= 0:
+            return None
+        beta = float(np.cov(a, b, ddof=1)[0, 1] / var_m)
+        return beta if np.isfinite(beta) else None
 
     def _finalise(self, metrics: dict[str, Any], observations: list[Observation] | None = None) -> dict:
         if observations is None:
@@ -409,27 +490,42 @@ class RiskAnalysisAgent:
             "currency": m["currency"],
             "portfolio_value": m["portfolio_value"],
             "stress_tests": m["stress_tests"],
+            "portfolio_beta": m.get("portfolio_beta"),
+            "custom_scenario": m.get("custom_scenario"),
             "sub_intent": "stress_test",
         }
-        worst = min(m["stress_tests"], key=lambda s: s.get("portfolio_loss_pct", 0)) if m["stress_tests"] else {}
+        tests = m["stress_tests"]
+        custom = next((t for t in tests if t.get("is_custom")), None)
+        historical = [t for t in tests if not t.get("is_custom")]
+        worst = min(historical, key=lambda s: s.get("portfolio_loss_pct", 0)) if historical else {}
+        beta = m.get("portfolio_beta")
         obs = []
+        if custom:
+            obs.append(Observation(
+                severity="warning" if custom["portfolio_loss_pct"] <= -15 else "info",
+                text=(
+                    f"If the market falls {abs(custom['market_decline_pct']):.0f}%, a portfolio with beta "
+                    f"{custom['beta_used']:.2f} would be expected to lose about "
+                    f"{abs(custom['portfolio_loss_pct']):.1f}% ({m['currency']} "
+                    f"{abs(custom['portfolio_loss_usd']):,.0f}), leaving {m['currency']} "
+                    f"{custom['surviving_value']:,.0f}."
+                ),
+            ))
         if worst:
             obs.append(Observation(
                 severity="critical" if worst.get("portfolio_loss_pct", 0) <= -40 else "warning",
                 text=(
-                    f"Worst modeled scenario ({worst.get('scenario')}): "
-                    f"{worst.get('portfolio_loss_pct'):+.2f}% drawdown → "
-                    f"{m['currency']} {abs(worst.get('portfolio_loss_usd', 0)):,.0f} loss."
+                    f"Worst historical replay ({str(worst.get('scenario')).replace('_', ' ')}): "
+                    f"{worst.get('portfolio_loss_pct'):+.1f}% → {m['currency']} "
+                    f"{abs(worst.get('portfolio_loss_usd', 0)):,.0f} loss."
                 ),
             ))
-        for s in m["stress_tests"][:2]:
-            if s is worst:
-                continue
+        if beta is not None:
             obs.append(Observation(
                 severity="info",
                 text=(
-                    f"{s.get('scenario')}: {s.get('portfolio_loss_pct'):+.2f}% draw, "
-                    f"surviving value {m['currency']} {s.get('surviving_value'):,.0f}."
+                    f"Measured portfolio beta vs the S&P 500 is {beta:.2f} — the book tends to move "
+                    f"about {beta:.2f}× the market, which is how scenario losses are scaled."
                 ),
             ))
         return self._finalise(focused, obs[:3])
@@ -647,26 +743,36 @@ class RiskAnalysisAgent:
 
     # ---------- data fetch ----------
     async def _fetch_all_history(self, positions: list[dict]) -> dict[str, list[float]]:
+        """1y daily closes (major units) per ticker + ``MARKET_PROXY``, aligned on shared dates."""
         tickers = sorted({str(p.get("ticker") or "").upper() for p in positions if p.get("ticker")})
+        wanted = [*tickers, self.MARKET_PROXY] if self.MARKET_PROXY not in tickers else tickers
 
-        async def one(t: str) -> tuple[str, list[float]]:
+        async def one(t: str) -> tuple[str, list[float], str, list[str]]:
             try:
-                payload = await asyncio.to_thread(
-                    self._yf.get_historical_prices, t, "1y", "1d"
-                )
-                bars = payload.get("bars") if isinstance(payload, dict) else None
-                closes = [
-                    float(b["close"])
-                    for b in (bars or [])
-                    if isinstance(b, dict) and b.get("close") is not None
-                ]
-                return t, closes
+                closes, cur, dates = await asyncio.to_thread(self._yf.fetch_closes, t, "1y")
+                return t, closes, cur, dates
             except Exception as e:
                 logger.warning("risk_analysis history fetch failed for %s: %s", t, e)
-                return t, []
+                return t, [], "USD", []
 
-        results = await asyncio.gather(*(one(t) for t in tickers))
-        return {t: closes for t, closes in results}
+        try:
+            await asyncio.to_thread(self._yf.prefetch_closes, wanted, "1y")
+        except Exception as e:
+            logger.warning("risk_analysis batch prefetch failed: %s", e)
+        results = await asyncio.gather(*(one(t) for t in wanted))
+        self._listing_currency = {t: cur for t, closes, cur, _ in results if closes}
+        series = {t: dict(zip(dates, closes)) for t, closes, _, dates in results if len(closes) >= 30}
+        if not series:
+            return {t: [] for t in wanted}
+        common = sorted(set.intersection(*(set(d) for d in series.values())))
+        out: dict[str, list[float]] = {t: [] for t in wanted}
+        if len(common) >= 60:
+            for t, by_date in series.items():
+                out[t] = [by_date[d] for d in common]
+        else:  # calendars barely overlap (e.g. Tokyo + NYSE holidays) — tail-align instead.
+            for t, closes, _, _ in results:
+                out[t] = closes
+        return out
 
     # ---------- math ----------
     def _compute_var(
@@ -711,20 +817,37 @@ class RiskAnalysisAgent:
         self,
         portfolio_value: float,
         positions_weights: dict[str, float],
+        beta: float | None = None,
+        custom_shock: float | None = None,
     ) -> list[dict]:
-        # ``positions_weights`` is unused at this layer because we apply a market-wide
-        # shock; kept in the signature so per-position betas can plug in later.
+        """Historical market shocks scaled by the portfolio's *adjusted* beta.
+
+        ``portfolio_loss_pct = clamp(β_adj, 0.3, 2.0) × market_decline`` with the
+        Blume adjustment ``β_adj = 0.67·β + 0.33`` (the convention used by
+        Bloomberg/Merrill): a one-year raw beta over-states persistence, and a
+        linear raw-beta extrapolation of a 50% crash would wipe out almost any
+        tech-heavy book. First-order (CAPM) estimate; a user-supplied shock
+        ("what if the market drops 20%") is evaluated first.
+        """
         _ = positions_weights
+        b = 1.0 if beta is None else max(0.3, min(2.0, 0.67 * float(beta) + 0.33))
+        scenarios: list[tuple[str, float]] = []
+        if custom_shock is not None:
+            scenarios.append((f"custom_market_{custom_shock * 100:+.0f}pct", custom_shock))
+        scenarios.extend(self.SCENARIOS.items())
         out = []
-        for scenario, decline in self.SCENARIOS.items():
-            loss = portfolio_value * decline
+        for scenario, decline in scenarios:
+            port_pct = max(-1.0, decline * b)
+            loss = portfolio_value * port_pct
             out.append(
                 {
                     "scenario": scenario,
                     "market_decline_pct": round(decline * 100, 2),
+                    "portfolio_loss_pct": round(port_pct * 100, 2),
                     "portfolio_loss_usd": round(loss, 2),
-                    "portfolio_loss_pct": round(decline * 100, 2),
                     "surviving_value": round(portfolio_value + loss, 2),
+                    "beta_used": round(b, 2),
+                    "is_custom": scenario.startswith("custom_"),
                 }
             )
         return out
@@ -763,34 +886,46 @@ class RiskAnalysisAgent:
                     out[f"{a}__{kept[j]}"] = round(r, 3)
         return out
 
-    # ---------- LLM observations ----------
+    # ---------- observations (deterministic) ----------
     async def _generate_observations(self, metrics: dict[str, Any]) -> list[Observation]:
-        system = (
-            "You are a portfolio risk analyst. Given these risk metrics, identify the "
-            "top 3 risk concerns in plain language.\n"
-            "Rules:\n"
-            "- Maximum 3 observations\n"
-            "- Reference specific numbers (VaR, max drawdown, Sharpe, correlations)\n"
-            "- Surface dangerous correlations and stress-test losses, not generic warnings\n"
-            "- severity: info / warning / critical\n"
-            '- Return JSON: {"observations": [{"severity": "info|warning|critical", "text": "..."}]}'
-        )
+        """Rule-based risk flags grounded in the computed metrics (no LLM on the hot path)."""
         try:
-            raw = await self._llm.complete(
-                [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": json.dumps(metrics, ensure_ascii=False)},
-                ],
-                response_model=_ObsList,
-                temperature=0.3,
-                max_tokens=600,
-            )
-            if not isinstance(raw, _ObsList):
-                raise TypeError("LLM returned non-_ObsList response")
-            obs = raw.observations[:3]
-            return obs if obs else self._default_observations(metrics)
+            out: list[Observation] = []
+            ccy = metrics.get("currency", "USD")
+            var = metrics.get("var") or {}
+            v95, v95p = var.get("one_day_95"), var.get("one_day_95_pct")
+            if isinstance(v95, (int, float)) and v95 > 0:
+                pct = f" ({v95p:.1f}% of value)" if isinstance(v95p, (int, float)) else ""
+                out.append(Observation(severity="warning" if (v95p or 0) > 3 else "info", text=(
+                    f"On 1 trading day in 20 you should expect to lose at least {ccy} {v95:,.0f}{pct} (95% one-day VaR)."
+                )))
+            beta = metrics.get("portfolio_beta")
+            if isinstance(beta, (int, float)):
+                if beta >= 1.2:
+                    out.append(Observation(severity="warning", text=(
+                        f"Portfolio beta is {beta:.2f}: historically it has moved about {beta:.1f}× as much as the S&P 500, "
+                        "amplifying both rallies and sell-offs."
+                    )))
+                elif beta <= 0.8:
+                    out.append(Observation(severity="info", text=(
+                        f"Portfolio beta is {beta:.2f}, so it has been less sensitive than the S&P 500 to market swings."
+                    )))
+            corr = metrics.get("significant_correlations") or {}
+            if corr:
+                pair, r = max(corr.items(), key=lambda kv: abs(kv[1]))
+                a, b = pair.split("__") if "__" in pair else (pair, "")
+                out.append(Observation(severity="warning", text=(
+                    f"{len(corr)} holding pair(s) are highly correlated (strongest {a}/{b} at {r:.2f}), "
+                    "so they tend to fall together and diversify less than their count suggests."
+                )))
+            mdd = metrics.get("max_drawdown_pct")
+            if isinstance(mdd, (int, float)) and mdd <= -20 and len(out) < 3:
+                out.append(Observation(severity="warning", text=(
+                    f"The portfolio's worst peak-to-trough fall over the past year was {mdd:.1f}%."
+                )))
+            return out[:3] or self._default_observations(metrics)
         except Exception:
-            logger.exception("risk_analysis observation LLM failed; using defaults")
+            logger.exception("risk observations failed; using defaults")
             return self._default_observations(metrics)
 
     def _default_observations(self, metrics: dict[str, Any]) -> list[Observation]:

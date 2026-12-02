@@ -9,6 +9,9 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+import threading
+import time
+
 import numpy as np
 import yfinance as yf
 from agno.tools import Toolkit
@@ -45,16 +48,76 @@ def _normalise_weights(weights: list[float]) -> list[float]:
     return (arr / s).tolist()
 
 
+_INFO_TTL_S = 1800.0
+_info_cache: dict[str, tuple[float, dict]] = {}
+_info_locks: dict[str, threading.Lock] = {}
+_info_guard = threading.Lock()
+
+
 def _ticker_info(ticker: str) -> dict:
+    """``Ticker.info`` with a 30-minute cache (sector/country/dividends rarely change).
+
+    Sector, dividend and geographic tools all need the same blob; without the
+    cache each request paid three throttled Yahoo round-trips per holding.
+    """
     sym = normalize_yfinance_ticker(ticker)
     if sym is None:
         return {}
-    try:
-        yfinance_pause()
-        return yf.Ticker(sym).info or {}
-    except Exception as e:
-        logger.warning("portfolio_analytics_mcp info fetch failed for %s: %s", sym, e)
-        return {}
+    with _info_guard:
+        lock = _info_locks.setdefault(sym, threading.Lock())
+    with lock:
+        hit = _info_cache.get(sym)
+        if hit and time.monotonic() - hit[0] < _INFO_TTL_S:
+            return hit[1]
+        try:
+            yfinance_pause()
+            info = yf.Ticker(sym).info or {}
+        except Exception as e:
+            logger.warning("portfolio_analytics_mcp info fetch failed for %s: %s", sym, e)
+            return {}
+        if info:
+            _info_cache[sym] = (time.monotonic(), info)
+        return info
+
+
+def _is_fund(info: dict) -> bool:
+    return str(info.get("quoteType") or "").upper() in {"ETF", "MUTUALFUND"}
+
+
+def _sector_label(info: dict) -> str:
+    if info.get("sector"):
+        return str(info["sector"])
+    if _is_fund(info):
+        cat = str(info.get("category") or "").strip()
+        return f"Fund: {cat}" if cat else "Diversified fund"
+    return "Unknown"
+
+
+def _country_label(info: dict) -> str:
+    if info.get("country"):
+        return str(info["country"])
+    if _is_fund(info):
+        return "Diversified (fund)"
+    return "Unknown"
+
+
+def _pair_weights(tickers: list[str], weights: list[float]) -> tuple[list[str], list[float]]:
+    """Filter blank tickers *together with* their weights, then normalise."""
+    tick_list = list(tickers or [])
+    w_list = list(weights or [])
+    if len(w_list) != len(tick_list):
+        clean = [str(t).strip().upper() for t in tick_list if str(t or "").strip()]
+        return clean, ([1.0 / len(clean)] * len(clean) if clean else [])
+    pairs = [
+        (str(t).strip().upper(), _safe_float(w, 0.0) or 0.0)
+        for t, w in zip(tick_list, w_list)
+        if str(t or "").strip()
+    ]
+    clean = [t for t, _ in pairs]
+    w = _normalise_weights([w for _, w in pairs])
+    if clean and sum(w) <= 0:
+        w = [1.0 / len(clean)] * len(clean)
+    return clean, w
 
 
 def _ticker_close_history(ticker: str, period: str = "1y") -> np.ndarray:
@@ -100,7 +163,7 @@ class PortfolioAnalyticsMCPServer(Toolkit):
     ) -> dict:
         """Annualised return, vol, and Sharpe for the given (tickers, weights)."""
         try:
-            clean = [str(t).upper() for t in (tickers or []) if str(t).strip()]
+            clean, w_full = _pair_weights(tickers, weights)
             if not clean:
                 return {"error": "no tickers provided"}
 
@@ -120,12 +183,7 @@ class PortfolioAnalyticsMCPServer(Toolkit):
                 returns_matrix.append(rets)
                 kept_tickers.append(t)
 
-            w_full = _normalise_weights(weights)
-            # Weight vector must align with the surviving tickers; fall back to
-            # equal-weight if lengths don't match.
-            if len(w_full) != len(clean):
-                w = np.array([1.0 / len(kept_tickers)] * len(kept_tickers))
-            else:
+            if True:
                 idx = [clean.index(t) for t in kept_tickers]
                 w = np.array([w_full[i] for i in idx], dtype=float)
                 if w.sum() > 0:
@@ -135,7 +193,7 @@ class PortfolioAnalyticsMCPServer(Toolkit):
 
             R = np.vstack(returns_matrix)
             mean_daily = R.mean(axis=1)
-            cov_daily = np.cov(R)
+            cov_daily = np.atleast_2d(np.cov(R))
             port_mean_daily = float(w @ mean_daily)
             port_var_daily = float(w @ cov_daily @ w)
 
@@ -208,7 +266,8 @@ class PortfolioAnalyticsMCPServer(Toolkit):
                 interpretation = "moderate"
 
             return {
-                "benchmark": benchmark,
+                "benchmark": "S&P 500 (Yahoo 5y monthly beta)",
+                "requested_benchmark": benchmark,
                 "portfolio_beta": round(portfolio_beta, 3) if portfolio_beta is not None else None,
                 "interpretation": interpretation,
                 "per_position_beta": per_position,
@@ -225,17 +284,11 @@ class PortfolioAnalyticsMCPServer(Toolkit):
     ) -> dict:
         """Sector breakdown with overweight flagging at 40%."""
         try:
-            clean = [str(t).upper() for t in (tickers or []) if str(t).strip()]
+            clean, w_full = _pair_weights(tickers, weights)
             if not clean:
                 return {"error": "no tickers provided"}
 
-            w_full = _normalise_weights(weights)
-            if len(w_full) != len(clean):
-                w_full = [1.0 / len(clean)] * len(clean)
-
-            sectors = _parallel_map(
-                lambda t: (t, str(_ticker_info(t).get("sector") or "Unknown")), clean
-            )
+            sectors = _parallel_map(lambda t: (t, _sector_label(_ticker_info(t))), clean)
 
             by_sector: dict[str, float] = {}
             for (t, sector), w in zip(sectors, w_full):
@@ -299,27 +352,20 @@ class PortfolioAnalyticsMCPServer(Toolkit):
                 rate = meta.get("dividend_rate")
                 price = meta.get("current_price")
 
-                # Prefer rate × shares; if shares missing infer from value÷price.
-                if rate and qty > 0:
-                    annual_income = rate * qty
-                elif rate and price and price > 0 and value > 0:
-                    annual_income = rate * (value / price)
-                else:
-                    # Last-resort: normalise yield then apply to value.
-                    yr = meta.get("dividend_yield_raw")
-                    if yr is None:
-                        yield_fraction = None
-                    elif yr > 1.0:
-                        yield_fraction = yr / 100.0
-                    elif yr > 0.30:
-                        # Implausibly large for a fraction (>30% yield) — assume
-                        # this reading is already percent-units.
-                        yield_fraction = yr / 100.0
-                    else:
-                        yield_fraction = yr
-                    annual_income = (
-                        yield_fraction * value if (yield_fraction and value) else 0.0
-                    )
+                # ``current_value`` is already in USD while ``dividendRate`` is in the
+                # listing currency (sometimes pence), so work with a currency-free
+                # *yield* and apply it to the USD value.
+                _ = qty
+                yield_fraction: float | None = None
+                yr = meta.get("dividend_yield_raw")
+                if yr:
+                    # yfinance >= 0.2.5x reports ``dividendYield`` in percent (AAPL ≈ 0.4).
+                    yield_fraction = yr / 100.0
+                elif rate and price and price > 0:
+                    yield_fraction = rate / price
+                    if yield_fraction > 0.25:  # rate in GBP vs price in GBp, etc.
+                        yield_fraction /= 100.0
+                annual_income = yield_fraction * value if (yield_fraction and value > 0) else 0.0
 
                 if annual_income > 0:
                     payers += 1
@@ -360,17 +406,11 @@ class PortfolioAnalyticsMCPServer(Toolkit):
     ) -> dict:
         """Country-of-domicile breakdown with 80% home-bias flag."""
         try:
-            clean = [str(t).upper() for t in (tickers or []) if str(t).strip()]
+            clean, w_full = _pair_weights(tickers, weights)
             if not clean:
                 return {"error": "no tickers provided"}
 
-            w_full = _normalise_weights(weights)
-            if len(w_full) != len(clean):
-                w_full = [1.0 / len(clean)] * len(clean)
-
-            countries = _parallel_map(
-                lambda t: (t, str(_ticker_info(t).get("country") or "Unknown")), clean
-            )
+            countries = _parallel_map(lambda t: (t, _country_label(_ticker_info(t))), clean)
 
             by_country: dict[str, float] = {}
             for (t, country), w in zip(countries, w_full):
@@ -434,10 +474,13 @@ class PortfolioAnalyticsMCPServer(Toolkit):
             if total_value <= 0:
                 return {"error": "portfolio value evaluates to zero"}
 
+            # Since-purchase returns must be weighted by *cost basis* — weighting by
+            # current value overstates winners (A 100→200, B 100→50 is +25%, not +70%).
+            total_cost = sum(r["quantity"] * r["avg_cost"] for r in enriched) or 1.0
             attribution = []
             total_contribution = 0.0
             for r in enriched:
-                weight = r["current_value"] / total_value
+                weight = (r["quantity"] * r["avg_cost"]) / total_cost
                 contribution = (r["position_return_pct"] / 100.0) * weight
                 total_contribution += contribution
                 attribution.append({

@@ -57,7 +57,7 @@ def _retention_hours() -> float:
 
 
 def _max_total_bytes() -> int | None:
-    raw = os.environ.get("REPORT_MAX_TOTAL_MB", "256").strip()
+    raw = os.environ.get("REPORT_MAX_TOTAL_MB", "256").strip().lower()
     if raw in {"", "0", "off", "none"}:
         return None
     try:
@@ -67,7 +67,7 @@ def _max_total_bytes() -> int | None:
 
 
 def _max_files() -> int | None:
-    raw = os.environ.get("REPORT_MAX_FILES", "500").strip()
+    raw = os.environ.get("REPORT_MAX_FILES", "500").strip().lower()
     if raw in {"", "0", "off", "none"}:
         return None
     try:
@@ -158,8 +158,8 @@ def retention_policy() -> dict[str, str | float | int | None]:
     max_files_raw = os.environ.get("REPORT_MAX_FILES", "500").strip()
     return {
         "retention_hours": _retention_hours(),
-        "max_total_mb": None if max_mb_raw.lower() in {"off", "none", ""} else max_mb_raw,
-        "max_files": None if max_files_raw.lower() in {"off", "none", ""} else max_files_raw,
+        "max_total_mb": None if max_mb_raw.lower() in {"off", "none", "", "0"} else max_mb_raw,
+        "max_files": None if max_files_raw.lower() in {"off", "none", "", "0"} else max_files_raw,
         "cleanup_interval_sec": os.environ.get("REPORT_CLEANUP_INTERVAL_SEC", "3600"),
     }
 

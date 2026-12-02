@@ -22,37 +22,32 @@ ORCHESTRATED = frozenset(
     }
 )
 
-# Soft remaps: classifier categories that should reach a concrete agent.
-NEWS_INTENTS = frozenset({"predictive_analysis"})
-
-REPORT_INTENTS = frozenset({"financial_planning"})
 
 
 def _use_agno_multiagent_team() -> bool:
-    """Groq free-tier TPM (~6000/min) cannot sustain coordinate-mode teams; prefer orchestrator.
+    """The deterministic orchestrator is the default for every provider.
 
-    Set ``FINSIGHT_USE_AGNO_TEAM=1`` to force the Agno team when using Groq only.
-    With OpenAI configured, the team is used unless ``FINSIGHT_USE_AGNO_TEAM=0``.
+    Set ``FINSIGHT_USE_AGNO_TEAM=1`` to route data intents through the Agno
+    coordinate-mode team instead (needs a provider with generous TPM limits).
     """
     raw = os.environ.get("FINSIGHT_USE_AGNO_TEAM", "").strip().lower()
-    groq_only = bool(os.environ.get("GROQ_API_KEY", "").strip()) and not bool(
-        os.environ.get("OPENAI_API_KEY", "").strip()
-    )
-    if raw in ("1", "true", "yes", "on"):
-        return True
-    if raw in ("0", "false", "no", "off"):
-        return False
-    return not groq_only
+    return raw in ("1", "true", "yes", "on")
 
 
 class AgentRouter:
-    """Primary path: ``FinsightAgnoTeam``. Falls back to ``FinsightOrchestrator`` automatically when no LLM key is configured."""
+    """Primary path: ``FinsightOrchestrator`` (deterministic, parallel). Optional Agno team via env flag."""
 
     def __init__(self, llm: LLMClient) -> None:
         self._llm = llm
         self._orchestrator = FinsightOrchestrator(llm)
-        self._team = FinsightAgnoTeam(llm)
+        self._team_obj: FinsightAgnoTeam | None = None
         self._stub = StubAgent()
+
+    @property
+    def _team(self) -> FinsightAgnoTeam:
+        if self._team_obj is None:
+            self._team_obj = FinsightAgnoTeam(self._llm)
+        return self._team_obj
 
     async def route(
         self,
@@ -82,19 +77,9 @@ class AgentRouter:
                 )
                 return await _dispatch_orchestrator(classifier_result)
 
-            if agent in NEWS_INTENTS:
-                remapped = classifier_result.model_copy(update={"agent": "financial_news"})
-                if use_team:
-                    return await _dispatch_team(remapped)
-                return await _dispatch_orchestrator(remapped)
-
-            if agent in REPORT_INTENTS:
-                remapped = classifier_result.model_copy(update={"agent": "report_generator"})
-                if use_team:
-                    return await _dispatch_team(remapped)
-                return await _dispatch_orchestrator(remapped)
-
-            return await self._stub.run(agent, intent, entities)
+            # Advisor intents (education, planning, calculators, strategy, support)
+            # and soft remaps (predictive → market/news) live in the orchestrator.
+            return await _dispatch_orchestrator(classifier_result)
         except Exception:
             logger.exception("AgentRouter.route unexpected failure for agent=%s", agent)
             return AgentResponse(

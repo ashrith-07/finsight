@@ -20,6 +20,7 @@ from src.llm.agno_model import agno_allows_structured_output_with_tools, get_agn
 from src.llm.base import LLMClient
 from src.logging_config import get_logger
 from src.mcp import web_search_mcp, yfinance_mcp
+from src.market_units import major_currency, minor_divisor
 from src.models import (
     CompanyInfo,
     MarketResearchResult,
@@ -60,7 +61,7 @@ _SUB_INTENT_RULES: list[tuple[str, re.Pattern[str]]] = [
 
 def _detect_sub_intent(intent: str, query: str, ticker_count: int) -> str:
     """Default to comparison whenever 2+ tickers are explicitly given."""
-    text = f"{intent or ''} {query or ''}"
+    text = query if (query or "").strip() else (intent or "")
     for label, rx in _SUB_INTENT_RULES:
         if rx.search(text):
             return label
@@ -112,6 +113,11 @@ class MarketResearchAgent:
         if self._agno_react_checked:
             return self._agno_react
         self._agno_react_checked = True
+        from src.llm.agno_model import agent_tool_loops_enabled
+
+        if not agent_tool_loops_enabled():
+            self._agno_react = None
+            return None
         model = get_agno_model()
         if model is None:
             self._agno_react = None
@@ -173,12 +179,13 @@ class MarketResearchAgent:
         tickers: list[str],
         intent: str,
         query: str = "",
+        sub_intent: str | None = None,
     ) -> MarketResearchResult:
         clean = _normalize_tickers(tickers)
         if not clean:
             return self._no_ticker_response(intent)
 
-        react = self._ensure_agno_react()
+        react = self._ensure_agno_react() if sub_intent is None else None
         if react is not None:
             try:
                 ctx = self._build_research_context(clean, intent, query)
@@ -188,15 +195,16 @@ class MarketResearchAgent:
                     return parsed
             except Exception as e:
                 logger.error("Market Agno react error: %s", e)
-        return await self._run_legacy(clean, intent, query)
+        return await self._run_legacy(clean, intent, query, sub_intent=sub_intent)
 
     async def _run_legacy(
         self,
         clean: list[str],
         intent: str,
         query: str,
+        sub_intent: str | None = None,
     ) -> MarketResearchResult:
-        sub = self._detect_sub_intent(intent, query, len(clean))
+        sub = sub_intent or self._detect_sub_intent(intent, query, len(clean))
         if sub == "price_check":
             return await self._price_check(clean)
         if sub == "fundamentals":
@@ -217,8 +225,14 @@ class MarketResearchAgent:
             asyncio.gather(*snap_tasks),
             asyncio.gather(*info_tasks),
         )
-        snapshots = [s for s in snapshots_raw if s is not None]
-        infos = [i for i in infos_raw if i is not None]
+        # Keep the two lists index-aligned (the UI pairs quote[i] with info[i]):
+        # drop a ticker from both when its quote failed, and stub a missing info.
+        pairs = [
+            (snap, info or CompanyInfo(name=snap.ticker, sector=None, industry=None, country=None, summary=None))
+            for snap, info in zip(snapshots_raw, infos_raw) if snap is not None
+        ]
+        snapshots = [p[0] for p in pairs]
+        infos = [p[1] for p in pairs] if pairs else [i for i in infos_raw if i is not None]
 
         if not snapshots:
             return MarketResearchResult(
@@ -232,10 +246,9 @@ class MarketResearchAgent:
                 sub_intent=sub, extras=None,
             )
 
-        observations = await self._generate_observations(snapshots, infos, intent, self._llm)
-        comparison_note = (
-            await self._generate_comparison(snapshots, self._llm) if len(snapshots) >= 2 else None
-        )
+        # Deterministic, number-grounded notes; prose comes from the synthesis step.
+        observations = _rule_observations(snapshots)
+        comparison_note = _rule_comparison(snapshots) if len(snapshots) >= 2 else None
 
         return MarketResearchResult(
             tickers=clean, snapshots=snapshots, company_info=infos,
@@ -497,7 +510,8 @@ class MarketResearchAgent:
             prev_close = _safe_float(info.get("previousClose")) or _safe_float(
                 info.get("regularMarketPreviousClose")
             )
-            currency = str(info.get("currency") or "USD").upper()
+            raw_ccy = str(info.get("currency") or "USD")
+            currency = major_currency(raw_ccy)  # "GBp" → "GBP"; prices converted below
 
             # Last-resort price/prev_close from the recent 2-day history.
             if (current is None or prev_close is None) and hist is not None and not hist.empty:
@@ -531,6 +545,13 @@ class MarketResearchAgent:
             fifty_two_low = (
                 _safe_float(info.get("fiftyTwoWeekLow")) or current
             )
+
+            # London (pence), Johannesburg (cents)… → major units so the label matches.
+            div = minor_divisor(raw_ccy)
+            if div != 1.0:
+                current, prev_close, day_open, day_high, day_low, fifty_two_high, fifty_two_low = (
+                    v / div for v in (current, prev_close, day_open, day_high, day_low, fifty_two_high, fifty_two_low)
+                )
 
             day_change_pct = (current - prev_close) / prev_close * 100.0
             if fifty_two_high > 0:
@@ -684,6 +705,51 @@ class MarketResearchAgent:
 
 def _direction(change_pct: float) -> str:
     return "up" if change_pct >= 0 else "down"
+
+
+def _rule_observations(snapshots: list[PriceSnapshot]) -> list[Observation]:
+    out: list[Observation] = []
+    for s in snapshots[:4]:
+        span = (s.fifty_two_week_high - s.fifty_two_week_low) or 1.0
+        pos = (s.current_price - s.fifty_two_week_low) / span * 100.0
+        dist = abs(s.distance_from_52w_high_pct)
+        if dist < 3:
+            where = "trading near its 52-week high"
+        elif pos < 15:
+            where = "trading near its 52-week low"
+        else:
+            where = f"{dist:.1f}% below its 52-week high ({pos:.0f}% of the way up its 52-week range)"
+        sev = "warning" if abs(s.day_change_pct) >= 4 or pos < 15 else "info"
+        out.append(Observation(severity=sev, text=(
+            f"{s.ticker} is at {s.currency} {s.current_price:,.2f}, {_direction(s.day_change_pct)} "
+            f"{abs(s.day_change_pct):.2f}% today and {where}."
+        )))
+    return out or _default_observations(snapshots)
+
+
+def _rule_comparison(snapshots: list[PriceSnapshot]) -> str:
+    best = max(snapshots, key=lambda x: x.day_change_pct)
+    worst = min(snapshots, key=lambda x: x.day_change_pct)
+    near_high = min(snapshots, key=lambda x: abs(x.distance_from_52w_high_pct))
+    if best.day_change_pct >= 0:
+        lead = f"Today {best.ticker} leads ({best.day_change_pct:+.2f}%)"
+    else:
+        lead = f"In a down session {best.ticker} held up best ({best.day_change_pct:+.2f}%)"
+    parts = [f"{lead} and {worst.ticker} lags ({worst.day_change_pct:+.2f}%)."]
+    if len(snapshots) >= 2:
+        parts.append(
+            f"{near_high.ticker} is closest to its 52-week high ({abs(near_high.distance_from_52w_high_pct):.1f}% below)."
+        )
+    # Market caps are quoted in each listing's currency — only rank like with like.
+    caps = [s for s in snapshots if s.market_cap]
+    if len({c.currency for c in caps}) > 1:
+        caps = []
+    if len(caps) >= 2:
+        big = max(caps, key=lambda x: x.market_cap or 0)
+        cap_ccy = big.currency or "USD"
+        cap_txt = f"${(big.market_cap or 0) / 1e9:,.0f}B" if cap_ccy == "USD" else f"{(big.market_cap or 0) / 1e9:,.0f}B {cap_ccy}"
+        parts.append(f"{big.ticker} is the largest by market value ({cap_txt}).")
+    return " ".join(parts)
 
 
 def _default_observations(snapshots: list[PriceSnapshot]) -> list[Observation]:

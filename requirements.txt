@@ -1,7 +1,6 @@
 # =============================================================================
-# Finsight AI — Team Lead Assignment — Core Dependencies
+# Finsight AI — runtime + test dependencies
 # =============================================================================
-# This is the minimal set we ship. Add what you need; justify additions in your README.
 
 # --- Web framework + streaming ---
 fastapi>=0.111.0
@@ -14,14 +13,14 @@ pydantic>=2.7.0
 
 # --- LLM ---
 openai>=1.30.0             # OpenAI Python SDK — structured outputs, streaming
-groq>=0.9.0                # Groq SDK (Agno Groq model + GroqLLMClient when GROQ_API_KEY is set)
+groq>=0.30.0               # Groq SDK — gpt-oss reasoning params (reasoning_effort, include_reasoning)
 
 # --- Utilities ---
 python-dotenv>=1.0.0
 tenacity>=8.2.0
 
 # --- Market data (portfolio health agent) ---
-yfinance>=0.2.40
+yfinance>=0.2.54
 pandas>=2.0.0
 numpy>=1.26.0
 scipy>=1.11.0
@@ -30,11 +29,10 @@ scipy>=1.11.0
 scikit-learn>=1.4.0
 
 # --- Multi-agent ecosystem + MCP servers ---
-agno>=1.0.0
-agnos
-ddgs>=9.0.0                # DuckDuckGo search (preferred; avoids duckduckgo_search rename warning)
-duckduckgo-search>=6.0.0   # fallback if ddgs is unavailable
-fpdf2>=2.7.0
+agno>=2.0,<3               # Agno 2.x Agent / Team / Toolkit APIs
+ddgs>=9.0.0                # DuckDuckGo news (fallback only; Google News RSS is primary)
+duckduckgo-search>=6.0.0   # legacy package name, used if ddgs is unavailable
+fpdf2>=2.7.8               # PDF reports (uses FPDF.table)
 
 # --- Frontend serving ---
 aiofiles>=23.0.0
@@ -43,12 +41,3 @@ aiofiles>=23.0.0
 pytest>=8.2.0
 pytest-asyncio>=0.23.0
 pytest-mock>=3.14.0
-
-# =============================================================================
-# Suggested additions (add only what you actually use):
-#   - yfinance              — easy market data (stretch alternative: an MCP server)
-#   - pandas / numpy        — if your portfolio math gets non-trivial
-#   - asyncpg / aiosqlite   — only if you persist sessions in a real DB
-#   - tenacity              — if you implement retry policies
-#   - cachetools            — if you implement the optional dedupe cache
-# =============================================================================

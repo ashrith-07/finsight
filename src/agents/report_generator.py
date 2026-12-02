@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from typing import Any
 
 from agno.agent import Agent
@@ -52,6 +53,11 @@ class ReportGeneratorAgent:
         if self._agno_react_checked:
             return self._agno_react
         self._agno_react_checked = True
+        from src.llm.agno_model import agent_tool_loops_enabled
+
+        if not agent_tool_loops_enabled():
+            self._agno_react = None
+            return None
         model = get_agno_model()
         if model is None:
             self._agno_react = None
@@ -107,7 +113,11 @@ class ReportGeneratorAgent:
         user: dict,
         tickers: list[str] | None = None,
         format: str = "markdown",
+        prefetch: dict | None = None,
+        narrative: str | None = None,
     ) -> dict:
+        """Render a report. ``prefetch`` carries ecosystem results the orchestrator
+        already computed (portfolio / risk / news / market) so nothing is fetched twice."""
         react = self._ensure_agno_react()
         if react is not None:
             try:
@@ -118,7 +128,7 @@ class ReportGeneratorAgent:
                     return d
             except Exception as e:
                 logger.error("Report Agno react error: %s", e)
-        return await self._run_legacy(report_type, user, tickers, format)
+        return await self._run_legacy(report_type, user, tickers, format, prefetch, narrative)
 
     async def _run_legacy(
         self,
@@ -126,16 +136,19 @@ class ReportGeneratorAgent:
         user: dict,
         tickers: list[str] | None = None,
         format: str = "markdown",
+        prefetch: dict | None = None,
+        narrative: str | None = None,
     ) -> dict:
         rt = (report_type or "").strip().lower()
+        pre = prefetch or {}
         if rt == "portfolio":
-            return await self.generate_portfolio_report(user, format)
+            return await self.generate_portfolio_report(user, format, prefetch=pre, narrative=narrative)
         if rt == "market":
-            return await self.generate_market_report(tickers or [], format)
+            return await self.generate_market_report(tickers or [], format, prefetch=pre, narrative=narrative)
         if rt == "risk":
-            return await self.generate_risk_report(user, format)
+            return await self.generate_risk_report(user, format, prefetch=pre, narrative=narrative)
         if rt in {"comparison", "compare", "comparison_report"}:
-            return await self.generate_comparison_report(tickers or [], format)
+            return await self.generate_comparison_report(tickers or [], format, prefetch=pre, narrative=narrative)
         return {
             "error": f"unknown report_type '{report_type}'",
             "supported": ["portfolio", "market", "risk", "comparison"],
@@ -144,51 +157,91 @@ class ReportGeneratorAgent:
     @staticmethod
     def detect_report_type(intent: str, query: str, tickers: list[str] | None) -> str:
         text = f"{(intent or '').lower()} {(query or '').lower()}"
-        if "compar" in text or "vs" in text or " versus " in text:
+        if "compar" in text or " vs " in f" {text} " or " versus " in text:
             return "comparison" if (tickers and len(tickers) >= 2) else "market"
-        if "risk" in text or "var" in text or "stress" in text:
+        if "risk" in text or "stress" in text or re.search(r"\bvar\b", text):
             return "risk"
         if tickers and ("market" in text or "stock" in text):
             return "market"
         return "portfolio"
 
     # ---------- portfolio ----------
-    async def generate_portfolio_report(self, user: dict, format: str) -> dict:
-        positions = list(user.get("positions") or [])
-        currency = str(user.get("base_currency") or "USD").upper()
+    async def generate_portfolio_report(
+        self, user: dict, format: str, prefetch: dict | None = None, narrative: str | None = None,
+    ) -> dict:
+        from src.agents.portfolio_health import PortfolioHealthAgent
 
-        priced_positions, current_value, total_cost = await self._price_positions(
-            positions, currency
+        pre = prefetch or {}
+        ph_agent = PortfolioHealthAgent(self._llm)
+        portfolio = pre.get("portfolio")
+        risk = pre.get("risk")
+        news = pre.get("news")
+
+        async def _none() -> None:
+            return None
+
+        tickers = [str(p.get("ticker") or "").upper() for p in user.get("positions") or [] if p.get("ticker")]
+        portfolio_r, risk_r, news_r, priced = await asyncio.gather(
+            ph_agent.run(user, sub_intent="full_health_check") if portfolio is None else _none(),
+            RiskAnalysisAgent(self._llm).run(user, sub_intent="full_risk") if risk is None else _none(),
+            FinancialNewsAgent(self._llm).run(tickers, ["portfolio"], user, sub_intent="ticker_news")
+            if news is None and tickers else _none(),
+            ph_agent._priced_positions(user),
         )
-        total_return_pct = (
-            ((current_value / total_cost) - 1.0) * 100.0 if total_cost > 0 else 0.0
-        )
+        portfolio = portfolio if portfolio is not None else portfolio_r
+        risk = risk if risk is not None else risk_r
+        news = news if news is not None else news_r
+        ph = portfolio.model_dump() if hasattr(portfolio, "model_dump") else dict(portfolio or {})
 
-        top_weight = 0.0
-        if current_value > 0 and priced_positions:
-            top_weight = max(p["current_value"] for p in priced_positions) / current_value * 100.0
-
-        flag = "low"
-        if top_weight > 40:
-            flag = "high"
-        elif top_weight >= 25:
-            flag = "medium"
-
+        rows, _prices, _fx, _warn = priced
+        total = sum(r["current_value"] for r in rows) or 1.0
+        positions = [
+            {
+                "ticker": r["ticker"],
+                "quantity": r.get("quantity"),
+                "avg_cost": r.get("avg_cost"),
+                "currency": r.get("currency") or "USD",
+                "current_price": r.get("current_price_local"),
+                "current_value": r["current_value"],
+                "weight_pct": r["current_value"] / total * 100,
+                "unrealised_pnl_pct": r.get("unrealised_pnl_pct"),
+            }
+            for r in rows
+        ]
+        perf = ph.get("performance") or {}
+        bench = ph.get("benchmark_comparison") or {}
+        extras = ph.get("extras") or {}
+        prefs = user.get("preferences") or {}
         portfolio_data = {
-            "base_currency": currency,
-            "current_value": round(current_value, 2),
-            "total_return_pct": round(total_return_pct, 2),
-            "benchmark": (user.get("preferences") or {}).get("preferred_benchmark") or "S&P 500",
-            "concentration_risk": {
-                "flag": flag,
-                "top_holding_weight_pct": round(top_weight, 2),
+            "base_currency": "USD",
+            "current_value": perf.get("current_value_total") or total,
+            "cost_basis": perf.get("cost_basis_total"),
+            "total_return_pct": perf.get("total_return_pct"),
+            "annualized_return_pct": perf.get("annualized_return_pct"),
+            "benchmark": bench.get("benchmark") or prefs.get("preferred_benchmark") or "S&P 500",
+            "benchmark_return_pct": bench.get("benchmark_return_pct"),
+            "alpha_pct": bench.get("alpha_pct"),
+            "concentration_risk": ph.get("concentration_risk") or {},
+            "positions": positions,
+            "sector_exposure": extras.get("sector_exposure") or {},
+            "geographic_exposure": extras.get("geographic_exposure") or {},
+            "dividend_analysis": extras.get("dividend_analysis") or {},
+            "risk": risk if isinstance(risk, dict) and risk.get("var") else {},
+            "news": (news or {}).get("articles") or [] if isinstance(news, dict) else [],
+            "observations": ph.get("observations") or [],
+            "narrative": narrative,
+            "profile": {
+                "name": user.get("name"),
+                "age": user.get("age"),
+                "risk_profile": user.get("risk_profile"),
+                "country": user.get("country"),
+                "preferred_benchmark": prefs.get("preferred_benchmark"),
             },
-            "positions": priced_positions,
-            "observations": [
-                {"severity": "info", "text": f"Snapshot taken across {len(priced_positions)} live positions."}
-            ],
         }
-
+        if not positions:
+            portfolio_data["observations"] = [
+                {"severity": "info", "text": ph.get("build_guidance") or "No positions on file yet."}
+            ]
         return await asyncio.to_thread(
             self._report.generate_portfolio_report,
             user.get("name") or "Investor",
@@ -196,194 +249,99 @@ class ReportGeneratorAgent:
             format,
         )
 
-    async def _price_positions(
-        self,
-        positions: list[dict],
-        currency: str,
-    ) -> tuple[list[dict], float, float]:
-        if not positions:
-            return [], 0.0, 0.0
-
-        async def one(pos: dict) -> dict:
-            ticker = str(pos.get("ticker") or "").upper()
-            qty = float(pos.get("quantity") or 0.0)
-            avg = float(pos.get("avg_cost") or 0.0)
-            try:
-                snap = await asyncio.to_thread(self._yf.get_price_snapshot, ticker)
-                price = snap.get("current_price") if isinstance(snap, dict) else None
-            except Exception as e:
-                logger.warning("report portfolio price fetch failed for %s: %s", ticker, e)
-                price = None
-            price = float(price) if price is not None else avg
-            return {
-                "ticker": ticker,
-                "quantity": qty,
-                "avg_cost": avg,
-                "currency": pos.get("currency") or currency,
-                "current_price": price,
-                "current_value": qty * price,
-                "cost_basis": qty * avg,
-            }
-
-        priced = await asyncio.gather(*(one(p) for p in positions))
-        cv = float(sum(p["current_value"] for p in priced))
-        tc = float(sum(p["cost_basis"] for p in priced))
-        return list(priced), cv, tc
-
     # ---------- market ----------
-    async def generate_market_report(self, tickers: list[str], format: str) -> dict:
-        clean = []
-        seen: set[str] = set()
-        for t in tickers or []:
-            s = str(t or "").strip().upper()
-            if s and s not in seen:
-                seen.add(s)
-                clean.append(s)
-
+    async def generate_market_report(
+        self,
+        tickers: list[str],
+        format: str,
+        prefetch: dict | None = None,
+        narrative: str | None = None,
+        report_type: str = "market",
+    ) -> dict:
+        clean = _dedupe_upper(tickers)
         if not clean:
-            return {
-                "format": format,
-                "error": "no tickers supplied for market report",
-            }
+            return {"format": format, "error": "no tickers supplied for market report"}
+        pre = prefetch or {}
+        market = pre.get("market")
+        mdict = market.model_dump() if hasattr(market, "model_dump") else (market or {})
+        news = pre.get("news") if isinstance(pre.get("news"), dict) else None
 
         snap_tasks = [asyncio.to_thread(self._yf.get_price_snapshot, t) for t in clean]
-        news_tasks = [
-            asyncio.to_thread(self._search.search_company_news, t, t, 7) for t in clean
-        ]
-        snapshots, news_lists = await asyncio.gather(
-            asyncio.gather(*snap_tasks, return_exceptions=True),
-            asyncio.gather(*news_tasks, return_exceptions=True),
+        fund_tasks = [asyncio.to_thread(self._yf.get_company_fundamentals, t) for t in clean]
+        news_task = (
+            FinancialNewsAgent(self._llm).run(clean, [], {}, sub_intent="ticker_news")
+            if news is None else asyncio.sleep(0, result=news)
         )
-
+        snapshots, fundamentals, news = await asyncio.gather(
+            asyncio.gather(*snap_tasks, return_exceptions=True),
+            asyncio.gather(*fund_tasks, return_exceptions=True),
+            news_task,
+        )
         snaps = [s for s in snapshots if isinstance(s, dict) and not s.get("error")]
-        news_flat: list[dict] = []
-        for nl in news_lists:
-            if isinstance(nl, list):
-                news_flat.extend([n for n in nl if isinstance(n, dict)])
-
+        funds = [f for f in fundamentals if isinstance(f, dict) and not f.get("error")]
+        if not narrative:
+            obs = [o.get("text") for o in (mdict.get("observations") or []) if isinstance(o, dict)]
+            narrative = " ".join(x for x in [mdict.get("comparison_note"), *obs[:2]] if x) or None
         return await asyncio.to_thread(
             self._report.generate_market_report,
             clean,
             snaps,
-            news_flat[:20],
+            (news or {}).get("articles") or [],
             format,
+            None,
+            report_type,
+            funds,
+            narrative,
         )
 
     # ---------- comparison ----------
     async def generate_comparison_report(
-        self, tickers: list[str], format: str
+        self, tickers: list[str], format: str, prefetch: dict | None = None, narrative: str | None = None,
     ) -> dict:
-        """Side-by-side comparison report — price, fundamentals, risk, news per ticker."""
-        clean: list[str] = []
-        seen: set[str] = set()
-        for t in tickers or []:
-            s = str(t or "").strip().upper()
-            if s and s not in seen:
-                seen.add(s)
-                clean.append(s)
-
+        clean = _dedupe_upper(tickers)
         if len(clean) < 2:
-            return {
-                "format": format,
-                "error": "comparison report needs at least 2 tickers",
-                "supplied": clean,
-            }
-
-        # Pull everything we need in parallel.
-        snap_tasks = [asyncio.to_thread(self._yf.get_price_snapshot, t) for t in clean]
-        fund_tasks = [asyncio.to_thread(self._yf.get_company_fundamentals, t) for t in clean]
-        news_tasks = [
-            asyncio.to_thread(self._search.search_company_news, t, t, 7) for t in clean
-        ]
-        snapshots, fundamentals, news_lists = await asyncio.gather(
-            asyncio.gather(*snap_tasks, return_exceptions=True),
-            asyncio.gather(*fund_tasks, return_exceptions=True),
-            asyncio.gather(*news_tasks, return_exceptions=True),
+            return {"format": format, "error": "comparison report needs at least 2 tickers", "supplied": clean}
+        return await self.generate_market_report(
+            clean, format, prefetch=prefetch, narrative=narrative, report_type="comparison",
         )
-
-        snaps = [s if isinstance(s, dict) and not s.get("error") else {"ticker": clean[i]}
-                 for i, s in enumerate(snapshots)]
-        funds = [f if isinstance(f, dict) and not f.get("error") else {"ticker": clean[i]}
-                 for i, f in enumerate(fundamentals)]
-
-        # News sentiment counts per ticker for the "News Sentiment Comparison" section.
-        from src.agents.news_agent import FinancialNewsAgent
-        scorer = FinancialNewsAgent(self._llm)
-        news_summary = []
-        for ticker, items in zip(clean, news_lists):
-            articles = items if isinstance(items, list) else []
-            counts = {"positive": 0, "negative": 0, "neutral": 0}
-            top_title = None
-            for it in articles:
-                if not isinstance(it, dict):
-                    continue
-                sent = scorer._score_sentiment(it.get("title", ""))
-                counts[sent] = counts.get(sent, 0) + 1
-                if top_title is None and it.get("title"):
-                    top_title = it["title"]
-            news_summary.append({
-                "ticker": ticker,
-                "article_count": sum(counts.values()),
-                **counts,
-                "top_headline": top_title,
-            })
-
-        return await asyncio.to_thread(
-            self._report.generate_market_report,
-            clean,
-            snaps,
-            self._build_comparison_payload(clean, snaps, funds, news_summary),
-            format,
-        )
-
-    def _build_comparison_payload(
-        self,
-        tickers: list[str],
-        snapshots: list[dict],
-        fundamentals: list[dict],
-        news_summary: list[dict],
-    ) -> list[dict]:
-        """Pack comparison rows into the news-list slot so the existing market-report
-        renderer surfaces them as headline-style bullets."""
-        rows: list[dict] = []
-        for t, s, f, n in zip(tickers, snapshots, fundamentals, news_summary):
-            price = s.get("current_price")
-            day = s.get("day_change_pct")
-            pe = f.get("pe_ratio")
-            margin = f.get("profit_margin")
-            de = f.get("debt_to_equity")
-            rows.append({
-                "title": (
-                    f"{t} — price {price}, day {day}%, P/E {pe}, "
-                    f"margin {margin}, D/E {de}, articles {n['article_count']} "
-                    f"(pos {n['positive']}/neu {n['neutral']}/neg {n['negative']})"
-                ),
-                "url": "",
-                "published_date": "",
-            })
-        return rows
 
     # ---------- risk ----------
-    async def generate_risk_report(self, user: dict, format: str) -> dict:
-        risk_metrics = await RiskAnalysisAgent(self._llm).run(user)
+    async def generate_risk_report(
+        self, user: dict, format: str, prefetch: dict | None = None, narrative: str | None = None,
+    ) -> dict:
+        pre = prefetch or {}
+        risk_metrics = pre.get("risk")
+        if not isinstance(risk_metrics, dict) or "var" not in risk_metrics:
+            risk_metrics = await RiskAnalysisAgent(self._llm).run(user, sub_intent="full_risk")
+        risk_metrics = dict(risk_metrics)
+        risk_metrics["user_name"] = user.get("name")
+        risk_metrics["narrative"] = narrative
         risk_metrics.setdefault("risk_profile", user.get("risk_profile"))
-        risk_metrics.setdefault(
-            "time_horizon", (user.get("preferences") or {}).get("time_horizon")
-        )
-        risk_metrics.setdefault(
-            "recommendations",
-            [
-                "Re-test the portfolio after any deposit larger than 10% of current value.",
-                "Watch the largest correlation pair — concentrated bets can move together in stress.",
-            ],
-        )
-        return await asyncio.to_thread(
-            self._report.generate_risk_report, risk_metrics, format
-        )
+        recs = []
+        beta = risk_metrics.get("portfolio_beta")
+        if isinstance(beta, (int, float)) and beta > 1.2:
+            recs.append(f"Portfolio beta is {beta:.2f}; adding lower-beta assets (bonds, staples) would damp drawdowns.")
+        if risk_metrics.get("significant_correlations"):
+            recs.append("Several holdings are highly correlated (>0.7) — they offer less diversification than their count suggests.")
+        mdd = risk_metrics.get("max_drawdown_pct")
+        if isinstance(mdd, (int, float)) and mdd < -20:
+            recs.append(f"The 1-year max drawdown was {mdd:.1f}%; confirm you could hold through a similar fall.")
+        recs.append("Re-run this analysis after any deposit or trade larger than 10% of portfolio value.")
+        risk_metrics["recommendations"] = recs
+        return await asyncio.to_thread(self._report.generate_risk_report, risk_metrics, format)
 
     # Convenience: news report builder reused by orchestration layers.
     async def collect_news(self, tickers: list[str], topics: list[str], user: dict) -> dict:
         return await FinancialNewsAgent(self._llm).run(tickers, topics, user)
+
+
+def _dedupe_upper(tickers: list[str] | None) -> list[str]:
+    out: list[str] = []
+    for t in tickers or []:
+        s = str(t or "").strip().upper()
+        if s and s not in out:
+            out.append(s)
+    return out
 
 
 async def run(

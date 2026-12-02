@@ -29,6 +29,29 @@ def _safe_float(value, default: float = 0.0) -> float:
     return f
 
 
+def _rate_decimal(value) -> float:
+    """Accept a rate as a decimal (0.07) *or* a percent (7) and return the decimal.
+
+    Any |value| >= 1 is interpreted as a percentage — nobody means a 100%+ annual rate.
+    """
+    r = _safe_float(value)
+    return r / 100.0 if abs(r) >= 1.0 else r
+
+
+def _rate_percent(value) -> float:
+    """Accept 8 (percent) or 0.08 (decimal) and return the percentage (8.0)."""
+    r = _safe_float(value)
+    return r * 100.0 if 0 < abs(r) < 1.0 else r
+
+
+def _finite_or_error(payload: dict, *keys: str) -> dict:
+    for k in keys:
+        v = payload.get(k)
+        if isinstance(v, float) and not math.isfinite(v):
+            return {"error": f"{k} overflowed — check the inputs (rates as 0.07 or 7 for 7%)"}
+    return payload
+
+
 class CalculatorMCPServer(Toolkit):
     """Financial calculations exposed as Agno tools."""
 
@@ -59,10 +82,14 @@ class CalculatorMCPServer(Toolkit):
         """
         try:
             P = _safe_float(principal)
-            r = _safe_float(annual_rate)
+            r = _rate_decimal(annual_rate)
             n = max(int(compounds_per_year or 12), 1)
             t = max(int(years or 0), 0)
             pmt_monthly = _safe_float(monthly_contribution)
+            if t > 100:
+                return {"error": "years must be between 0 and 100"}
+            if not -0.99 <= r <= 1.0:
+                return {"error": "annual_rate must be between -99% and 100%"}
 
             per_period_rate = r / n
             pmt_per_period = pmt_monthly * 12 / n
@@ -75,6 +102,8 @@ class CalculatorMCPServer(Toolkit):
                 year_breakdown.append({"year": year, "value": round(value, 2)})
 
             total_contributed = round(P + pmt_monthly * 12 * t, 2)
+            if not math.isfinite(value):
+                return {"error": "result overflowed — check annual_rate (use 0.07 or 7 for 7%)"}
             return {
                 "final_value": round(value, 2),
                 "total_contributed": total_contributed,
@@ -100,8 +129,12 @@ class CalculatorMCPServer(Toolkit):
         """Dollar-cost-averaging projection with month-by-month value."""
         try:
             pmt = _safe_float(monthly_amount)
-            r_annual = _safe_float(annual_return_pct) / 100.0
+            r_annual = _rate_percent(annual_return_pct) / 100.0
             t = max(int(years or 0), 0)
+            if t > 100:
+                return {"error": "years must be between 0 and 100"}
+            if not -0.99 <= r_annual <= 1.0:
+                return {"error": "annual_return_pct must be between -99% and 100%"}
             P = _safe_float(initial_investment)
             r_monthly = r_annual / 12.0
             months = t * 12
@@ -128,7 +161,7 @@ class CalculatorMCPServer(Toolkit):
                 "gain_pct": round((gain / invested * 100) if invested > 0 else 0.0, 2),
                 "monthly_amount": pmt,
                 "initial_investment": round(P, 2),
-                "annual_return_pct": _safe_float(annual_return_pct),
+                "annual_return_pct": round(r_annual * 100, 4),
                 "years": t,
                 "monthly_breakdown": breakdown,
             }
@@ -149,13 +182,26 @@ class CalculatorMCPServer(Toolkit):
         try:
             S = _safe_float(stock_price)
             K = _safe_float(strike_price)
-            T = max(int(time_to_expiry_days or 0), 1) / 365.0
-            sigma = _safe_float(volatility_pct) / 100.0
-            r = _safe_float(risk_free_rate)
+            days = int(time_to_expiry_days or 0)
+            T = days / 365.0
+            sigma = _rate_percent(volatility_pct) / 100.0
+            r = _rate_decimal(risk_free_rate)
             kind = (option_type or "call").lower().strip()
 
+            if kind not in ("call", "put"):
+                return {"error": "option_type must be 'call' or 'put'"}
             if S <= 0 or K <= 0 or sigma <= 0:
                 return {"error": "stock_price, strike_price, and volatility must be > 0"}
+            if days <= 0:
+                intrinsic = max(S - K, 0.0) if kind == "call" else max(K - S, 0.0)
+                return {
+                    "option_type": kind,
+                    "option_price": round(intrinsic, 4),
+                    "note": "option at/after expiry — value equals intrinsic value",
+                    "stock_price": S,
+                    "strike_price": K,
+                    "time_to_expiry_days": days,
+                }
 
             d1 = (math.log(S / K) + (r + 0.5 * sigma**2) * T) / (sigma * math.sqrt(T))
             d2 = d1 - sigma * math.sqrt(T)
@@ -190,7 +236,7 @@ class CalculatorMCPServer(Toolkit):
                 "stock_price": S,
                 "strike_price": K,
                 "time_to_expiry_days": int(time_to_expiry_days or 0),
-                "volatility_pct": _safe_float(volatility_pct),
+                "volatility_pct": round(sigma * 100, 4),
                 "risk_free_rate": r,
             }
         except Exception as e:
@@ -206,13 +252,15 @@ class CalculatorMCPServer(Toolkit):
         """Standard fixed-rate monthly amortisation schedule."""
         try:
             P = _safe_float(principal)
-            r_annual = _safe_float(annual_rate)
+            r_annual = _rate_decimal(annual_rate)
             t = max(int(years or 0), 0)
             n = t * 12
             r = r_annual / 12.0
 
             if P <= 0 or n <= 0:
                 return {"error": "principal and years must be > 0"}
+            if r_annual < 0 or r_annual > 1.0 or t > 50:
+                return {"error": "annual_rate must be between 0% and 100% and years <= 50"}
 
             if r == 0:
                 monthly_payment = P / n
@@ -264,8 +312,14 @@ class CalculatorMCPServer(Toolkit):
         """Retirement readiness check using compound growth + the 4% rule."""
         try:
             ca = max(int(current_age or 0), 0)
-            ra = max(int(retirement_age or 0), ca)
+            ra = int(retirement_age or 0)
+            if ra <= ca:
+                return {"error": "retirement_age must be greater than current_age"}
+            if ra > 100:
+                return {"error": "retirement_age must be 100 or less"}
             years_to_retire = ra - ca
+            if not -0.99 <= _rate_decimal(expected_annual_return) <= 1.0:
+                return {"error": "expected_annual_return must be between -99% and 100%"}
 
             grow = self.compound_interest(
                 principal=current_savings,
@@ -291,7 +345,7 @@ class CalculatorMCPServer(Toolkit):
             # Solve for required monthly contribution to exactly meet the goal:
             # FV_target = monthly_expenses * 12 / 0.04  (4%-rule capital).
             target_capital = (annual_expenses / 0.04) if annual_expenses > 0 else projected
-            r_monthly = _safe_float(expected_annual_return) / 12.0
+            r_monthly = _rate_decimal(expected_annual_return) / 12.0
             n_months = years_to_retire * 12
             P = _safe_float(current_savings)
 
@@ -321,7 +375,7 @@ class CalculatorMCPServer(Toolkit):
                 ),
                 "recommended_monthly_contribution_to_hit_goal": round(recommended_pmt, 2),
                 "current_monthly_contribution": _safe_float(monthly_contribution),
-                "expected_annual_return": _safe_float(expected_annual_return),
+                "expected_annual_return": _rate_decimal(expected_annual_return),
             }
         except Exception as e:
             logger.warning("calculator_mcp.retirement_projection failed: %s", e)
@@ -359,18 +413,24 @@ class CalculatorMCPServer(Toolkit):
                     "current_pct": cpct,
                 }
 
+            tgt = {str(k).strip().upper(): _safe_float(v) for k, v in (target_allocations or {}).items()}
+            tgt_sum = sum(tgt.values())
+            if tgt and 0 < tgt_sum <= 1.0001:  # fractions (0.5) → percent (50)
+                tgt = {k: v * 100.0 for k, v in tgt.items()}
+                tgt_sum *= 100.0
+            if tgt and abs(tgt_sum - 100.0) > 1.0:
+                return {"error": f"target allocations must sum to 100% (got {tgt_sum:.2f}%)"}
+
             trades: list[dict] = []
-            all_tickers = set(by_ticker) | {str(k).upper() for k in (target_allocations or {})}
+            all_tickers = set(by_ticker) | set(tgt)
             for t in sorted(all_tickers):
-                target_pct = _safe_float((target_allocations or {}).get(t)) or _safe_float(
-                    (target_allocations or {}).get(t.lower())
-                )
+                target_pct = tgt.get(t, 0.0)
                 cur = by_ticker.get(t, {"current_value": 0.0, "price": 0.0, "current_pct": 0.0})
                 target_value = total * target_pct / 100.0
                 delta_value = target_value - cur["current_value"]
                 action = "buy" if delta_value > 0 else ("sell" if delta_value < 0 else "hold")
                 shares = (
-                    round(delta_value / cur["price"], 4)
+                    round(abs(delta_value) / cur["price"], 4)
                     if cur["price"] and cur["price"] > 0 else None
                 )
                 trades.append({

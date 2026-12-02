@@ -177,9 +177,9 @@ class AgentResponse(BaseModel):
 class ChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    query: str
-    user: dict
-    session_id: str = "default"
+    query: str = Field(min_length=1, max_length=2000)
+    user: dict = Field(default_factory=dict)
+    session_id: str = Field(default="default", min_length=1, max_length=128)
 
 
 class SSEEvent(BaseModel):

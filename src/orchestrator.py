@@ -20,6 +20,7 @@ from src.agents import (
     ReportGeneratorAgent,
     RiskAnalysisAgent,
 )
+from src.agents.advisor import AdvisorAgent
 from src.agents.stub import StubAgent
 from src.llm.base import LLMClient
 from src.logging_config import get_logger
@@ -45,6 +46,37 @@ class FinsightOrchestrator:
 
     POST_AGENTS = ["report_generator"]
 
+    DEFAULT_MARKET_TICKERS = ("SPY", "QQQ", "DIA")
+    _PORTFOLIO_ACTION_RX = re.compile(
+        r"\b(rebalanc\w*|trim|overweight|underweight|allocation|diversif\w*|concentrat\w*|my\s+(?:portfolio|holdings|positions))\b",
+        re.I,
+    )
+
+    # "price a 30-day call on AAPL, strike 360" → Black-Scholes, not market research.
+    _OPTION_PRICE_RX = re.compile(
+        r"\b(?:black[\s-]?scholes|(?:call|put)\s+option\s+(?:price|value)|"
+        r"(?:price|value|worth)\b.{0,40}\b(?:call|put)\b.{0,60}\bstrike|"
+        r"\b(?:call|put)\b.{0,60}\bstrike\b.{0,60}\b(?:vol|volatility|iv|days?|expir))",
+        re.I,
+    )
+
+    # A request to *produce* a document: verb + optional article + ≤3 words + report/pdf.
+    # "make sense of NVDA's earnings report" / "prepare my portfolio for the CPI report"
+    # don't match (no article/possessive straight after the verb), and third-party
+    # reports (earnings, jobs, CPI …) are excluded explicitly below.
+    _REPORT_REQUEST_RX = re.compile(
+        r"\b(?:generate|create|make|build|produce|download|export|prepare|write|give\s+me|send\s+me)\s+"
+        r"(?:me\s+)?(?:a|an|my|the|this|that)?\s*(?:\w+\s+){0,3}?(?:report|pdf)\b"
+        r"|\b(?:as|in|to)\s+(?:a\s+)?pdf\b"
+        r"|\b(?:report|pdf)\b.{0,20}\b(?:download|export)\b",
+        re.I,
+    )
+    _THIRD_PARTY_REPORT_RX = re.compile(
+        r"\b(?:earnings|jobs|cpi|ppi|inflation|employment|payrolls?|fomc|fed|gdp|10-?[kq]|annual|quarterly|"
+        r"analyst|credit|research|broker|company)['’]?s?\s+reports?\b",
+        re.I,
+    )
+
     _REPORT_MARKET_RX = re.compile(
         r"\b(market\s+research|stock\s+report|equity\s+report|ticker|compare)\b",
         re.I,
@@ -58,54 +90,7 @@ class FinsightOrchestrator:
         self._news = FinancialNewsAgent(llm)
         self._report = ReportGeneratorAgent(llm)
         self._stub = StubAgent()
-        self._team: Team | None = None
-        self._meta_agent: Agent | None = None
-
-    def _ensure_team(self) -> Team | None:
-        if self._team is None:
-            from src.llm.agno_model import get_agno_model_strong
-
-            model = get_agno_model_strong()
-            if model is None:
-                return None
-            try:
-                self._team = Team(
-                    name="finsight_team",
-                    model=model,
-                    members=[
-                        self._risk.as_agno_agent(),
-                        self._news.as_agno_agent(),
-                        self._report.as_agno_agent(),
-                    ],
-                    instructions=(
-                        "You coordinate risk analytics, live news, and report rendering for Finsight. "
-                        "Delegate specialised work to members; never contradict numerical outputs "
-                        "computed by tools."
-                    ),
-                )
-            except Exception as e:
-                logger.warning("Agno Team initialisation skipped: %s", e)
-                return None
-        return self._team
-
-    def _ensure_meta_agent(self) -> Agent | None:
-        """Thin Agno shell for tooling compatibility; omitted when no LLM API key is configured."""
-        if self._meta_agent is None:
-            from src.llm.agno_model import get_agno_model
-
-            model = get_agno_model()
-            if model is None:
-                return None
-            self._meta_agent = Agent(
-                name="finsight_orchestrator",
-                model=model,
-                tools=[],
-                instructions=(
-                    "You are the Finsight orchestrator meta-agent. Runtime routing is handled in "
-                    "Python; this object exists for ecosystem tooling compatibility only."
-                ),
-            )
-        return self._meta_agent
+        self._advisor = AdvisorAgent(llm)
 
     async def run(
         self,
@@ -113,14 +98,28 @@ class FinsightOrchestrator:
         user: dict,
         query: str = "",
     ) -> AgentResponse:
-        self._ensure_team()
-        self._ensure_meta_agent()
-
         intent = classifier_result.intent or ""
         agent = classifier_result.agent or "general_query"
         entities = classifier_result.entities
+        label = agent
+        has_positions = bool(user.get("positions"))
 
-        if agent == "report_generator" or self._wants_report(intent):
+        # Soft remaps for categories that need live data.
+        if self._OPTION_PRICE_RX.search(query or ""):
+            agent = label = "financial_calculator"
+        if agent == "predictive_analysis":
+            agent = "market_research" if entities.tickers else "financial_news"
+        elif agent == "investment_strategy":
+            # "Should I trim NVDA to rebalance?" is about *my* portfolio, even though
+            # it names a ticker — the rebalance / concentration analysis answers it.
+            if has_positions and self._PORTFOLIO_ACTION_RX.search(query or ""):
+                agent = "portfolio_health"
+            elif entities.tickers:
+                agent = "market_research"
+            elif has_positions:
+                agent = "portfolio_health"
+
+        if agent == "report_generator" or self._wants_report(intent, query):
             payload = await self._run_report_ecosystem(entities, user, intent, query)
             timings, wall = _pop_timings(payload)
             return self._build_agent_response(
@@ -137,7 +136,7 @@ class FinsightOrchestrator:
             timings, wall = _pop_timings(eco)
             payload = eco.get("payload") or {}
             return self._build_agent_response(
-                "financial_news",
+                label if label != agent else "financial_news",
                 intent,
                 entities,
                 {"market_news": payload},
@@ -163,7 +162,7 @@ class FinsightOrchestrator:
                 eco.get("news") or {},
             )
             return self._build_agent_response(
-                agent,
+                label,
                 intent,
                 entities,
                 combined,
@@ -172,7 +171,7 @@ class FinsightOrchestrator:
             )
 
         if agent == "market_research":
-            tickers = list(entities.tickers or [])
+            tickers = list(entities.tickers or []) or list(self.DEFAULT_MARKET_TICKERS)
             eco = await self._run_market_research_ecosystem(tickers, intent, user, query)
             timings, wall = _pop_timings(eco)
             combined = self._synthesise_market_result(
@@ -181,7 +180,7 @@ class FinsightOrchestrator:
                 intent,
             )
             return self._build_agent_response(
-                agent,
+                label,
                 intent,
                 entities,
                 combined,
@@ -202,29 +201,15 @@ class FinsightOrchestrator:
                 execution_metadata=self._build_exec_metadata(timings, wall),
             )
 
-        # Stub path — single synthetic timing so the UI's exec_metadata
-        # contract is honoured even for not-yet-implemented agents.
-        stub_start = time.perf_counter()
-        stub_resp = await self._stub.run(agent, intent, entities)
-        stub_ms = round((time.perf_counter() - stub_start) * 1000)
-        return stub_resp.model_copy(update={
-            "execution_metadata": ExecutionMetadata(
-                agents_ran=[agent or "general_query"],
-                timings={agent or "general_query": stub_ms},
-                parallel=False,
-                wall_time_ms=stub_ms,
-                sequential_time_ms=stub_ms,
-                time_saved_ms=0,
-            )
-        })
+        # Education / planning / calculators / product & support questions.
+        return await self._advisor.run(label, intent, entities, user, query)
 
     # --- ecosystems ---------------------------------------------------------
 
     async def _run_portfolio_ecosystem(
         self, user: dict, entities: Entity, intent: str = "", query: str = "",
     ) -> dict[str, Any]:
-        positions = user.get("positions") or []
-        tickers = [str(p["ticker"]).upper() for p in positions if p.get("ticker")]
+        tickers = _top_tickers(user, 6)
 
         results, timings, wall = await self._run_parallel([
             ("portfolio_health", self._portfolio.run(user, intent=intent, query=query)),
@@ -265,8 +250,7 @@ class FinsightOrchestrator:
     async def _run_risk_ecosystem(
         self, user: dict, intent: str = "", query: str = "",
     ) -> dict[str, Any]:
-        positions = user.get("positions") or []
-        tickers = [str(p["ticker"]).upper() for p in positions if p.get("ticker")]
+        tickers = _top_tickers(user, 6)
         results, timings, wall = await self._run_parallel([
             ("risk_analysis", self._risk.run(user, intent=intent, query=query)),
             ("news_agent", self._news.run(
@@ -285,10 +269,7 @@ class FinsightOrchestrator:
         self, user: dict, entities: Entity, intent: str = "", query: str = "",
     ) -> dict[str, Any]:
         """Risk primary path plus ``portfolio_health`` (see ``PARALLEL_PAIRS``) and news."""
-        positions = user.get("positions") or []
-        tickers = list(entities.tickers or []) or [
-            str(p["ticker"]).upper() for p in positions if p.get("ticker")
-        ]
+        tickers = list(entities.tickers or []) or _top_tickers(user, 6)
 
         results, timings, wall = await self._run_parallel([
             ("portfolio_health", self._portfolio.run(user, intent=intent, query=query)),
@@ -327,7 +308,12 @@ class FinsightOrchestrator:
     ) -> dict[str, Any]:
         report_type = self._infer_report_type(intent, entities, query)
         tickers = list(entities.tickers or [])
-        fmt = "markdown"
+        low_q = (query or "").lower()
+        fmt = "markdown" if re.search(r"\b(markdown|md)\b", low_q) and "pdf" not in low_q else "pdf"
+        if report_type == "market" and not tickers:
+            tickers = [str(p["ticker"]).upper() for p in (user.get("positions") or []) if p.get("ticker")][:6]
+            if not tickers:
+                tickers = list(self.DEFAULT_MARKET_TICKERS)
 
         pre: dict[str, Any] = {}
         if report_type == "portfolio":
@@ -339,9 +325,16 @@ class FinsightOrchestrator:
         elif report_type == "comparison":
             pre = await self._run_market_research_ecosystem(tickers, intent, user, query)
 
+        # Analyst narrative (strong model, grounded on the prefetched numbers) is
+        # embedded in the document and re-used as the chat answer.
+        pre_clean = {k: v for k, v in pre.items() if not k.startswith("_")} if pre else {}
+        narrative = await self._report_narrative(report_type, pre_clean, user, query)
+
         # Render the report serially after prefetch so timings reflect reality.
         report_results, report_timings, report_wall = await self._run_parallel([
-            ("report_generator", self._report.run(report_type, user, tickers or None, fmt)),
+            ("report_generator", self._report.run(
+                report_type, user, tickers or None, fmt, prefetch=pre_clean, narrative=narrative,
+            )),
         ])
 
         # Merge prefetch + report timings; wall_time_ms is the sum (sequential phases).
@@ -356,14 +349,47 @@ class FinsightOrchestrator:
         out: dict[str, Any] = {
             "report_type": report_type,
             "report": report_results["report_generator"] or {},
+            "narrative": narrative,
             "_timings": merged_timings,
             "_wall_ms": merged_wall,
         }
-        if pre:
-            # Strip private bookkeeping before exposing prefetch in the result.
-            pre_clean = {k: v for k, v in pre.items() if not k.startswith("_")}
+        if pre_clean:
             out["prefetch"] = pre_clean
         return out
+
+    async def _report_narrative(self, report_type: str, pre: dict[str, Any], user: dict, query: str) -> str | None:
+        """Executive summary for the report (non-streaming); deterministic fallback."""
+        from src import synthesis
+        from src.llm import get_llm_client
+
+        if not pre:
+            return None
+        fake = {}
+        if pre.get("portfolio") is not None:
+            fake["portfolio_health"] = pre["portfolio"]
+        if pre.get("risk"):
+            fake["risk_analysis"] = pre["risk"]
+        if pre.get("market") is not None:
+            fake["market_research"] = pre["market"]
+        if pre.get("news"):
+            fake["market_news"] = pre["news"]
+        # The user's request ("make me a PDF…") is NOT the question to answer here —
+        # the model writes the summary that goes inside the generated document.
+        digest = synthesis.build_digest(
+            AgentResponse(agent=f"{report_type}_report", implemented=True, intent="report",
+                          entities=Entity(), result=fake, message=""),
+            user,
+            f"Write the executive summary of this {report_type} report (the document has already been generated).",
+        )
+        try:
+            text = await asyncio.wait_for(
+                synthesis.complete_narrative(get_llm_client(tier="strong"), digest), timeout=25,
+            )
+            if text and text.strip():
+                return text.strip()
+        except Exception as e:
+            logger.warning("report_narrative_failed: %s", str(e)[:200])
+        return synthesis.fallback_narrative(digest)
 
     # --- synthesis ----------------------------------------------------------
 
@@ -621,16 +647,18 @@ class FinsightOrchestrator:
 
     # --- helpers ------------------------------------------------------------
 
-    def _wants_report(self, intent: str) -> bool:
-        low = (intent or "").lower()
-        return "report" in low or "pdf" in low or "markdown export" in low
+    def _wants_report(self, intent: str, query: str = "") -> bool:
+        q = query or ""
+        if self._REPORT_REQUEST_RX.search(q):
+            return not (self._THIRD_PARTY_REPORT_RX.search(q) and not re.search(r"\bpdf\b", q, re.I))
+        return bool(re.search(r"(generate|create|export|download|produce|build)[\s\w-]{0,30}?(report|pdf)", intent or "", re.I))
 
     def _infer_report_type(self, intent: str, entities: Entity, query: str = "") -> str:
         low = f"{(intent or '').lower()} {(query or '').lower()}"
         tickers = list(entities.tickers or [])
         if ("compar" in low or " vs " in f" {low} " or "versus" in low) and len(tickers) >= 2:
             return "comparison"
-        if "risk" in low or "var" in low or "stress" in low:
+        if "risk" in low or re.search(r"\bvar\b", low) or "stress" in low:
             return "risk"
         if self._REPORT_MARKET_RX.search(low) or (tickers and "portfolio" not in low and "report" in low):
             return "market"
@@ -679,6 +707,24 @@ class FinsightOrchestrator:
         loc = f" Saved to {path}." if path else ""
         head = f"Generated {rt} report ({fn})."
         return f"{head}{loc}{(' ' + preview) if preview else ''}"
+
+
+def _top_tickers(user: dict, n: int) -> list[str]:
+    """Largest holdings by cost basis — keeps news overlays focused and fast."""
+    rows = []
+    for p in user.get("positions") or []:
+        if not p.get("ticker"):
+            continue
+        try:
+            w = float(p.get("quantity") or 0) * float(p.get("avg_cost") or 0)
+        except (TypeError, ValueError):
+            w = 0.0
+        rows.append((w, str(p["ticker"]).upper()))
+    out: list[str] = []
+    for _, t in sorted(rows, reverse=True):
+        if t not in out:
+            out.append(t)
+    return out[:n]
 
 
 def _pop_timings(eco: dict[str, Any]) -> tuple[dict[str, int], float]:

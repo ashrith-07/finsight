@@ -23,6 +23,7 @@ from src.agents.agno_react import coerce_pydantic
 from src.llm.agno_model import agno_allows_structured_output_with_tools, get_agno_model
 from src.llm.base import LLMClient
 from src.logging_config import get_logger
+from src.yfinance_throttle import yfinance_pause
 from src.mcp import calculator_mcp, portfolio_analytics_mcp, yfinance_mcp
 from src.models import (
     BenchmarkComparison,
@@ -41,7 +42,6 @@ DISCLAIMER = (
     "Please consult a qualified financial adviser before making investment decisions."
 )
 
-DEFAULT_BENCHMARK_RETURN_PCT = 14.2
 
 # Sub-intent ordering matters: more specific phrasings checked first.
 _SUB_INTENT_RULES: list[tuple[str, re.Pattern[str]]] = [
@@ -100,7 +100,9 @@ def _detect_sub_intent(intent: str, query: str) -> str:
     """Pick a focused mode by keyword-matching against intent + raw query.
     Defaults to ``full_health_check`` when nothing distinctive matches.
     """
-    text = f"{intent or ''} {query or ''}"
+    # The user's own words win; the classifier's paraphrased ``intent`` (which
+    # often contains words like "performance") is only used when no query exists.
+    text = query if (query or "").strip() else (intent or "")
     for label, rx in _SUB_INTENT_RULES:
         if rx.search(text):
             return label
@@ -294,46 +296,26 @@ def _parse_date(iso: str) -> datetime | None:
 
 
 def _close_usd_for_currency(amount_local: float, currency: str, fx: dict[str, float]) -> float:
-    c = currency.upper()
-    if c == "USD":
-        return float(amount_local)
-    if c == "EUR":
-        return float(amount_local) * fx.get("EURUSD", 1.0)
-    if c == "GBP":
-        return float(amount_local) * fx.get("GBPUSD", 1.0)
-    if c == "JPY":
-        # USDJPY = yen per 1 USD → USD = JPY / USDJPY
-        return float(amount_local) / fx.get("USDJPY", 150.0)
-    return float(amount_local)
+    """Convert ``amount_local`` (major units of ``currency``) to USD using ``fx`` (USD per unit)."""
+    from src.fx import to_usd
+
+    return to_usd(amount_local, currency, fx)
 
 
 def _thread_last_close(symbol: str) -> float | None:
+    """Latest close in **major** currency units (pence → pounds for ``.L`` listings)."""
     try:
-        t = yf.Ticker(symbol)
-        hist = t.history(period="5d", auto_adjust=True)
-        if hist is None or hist.empty:
-            fi = getattr(t, "fast_info", None)
-            if fi is not None and getattr(fi, "last_price", None):
-                return float(fi.last_price)
-            return None
-        return float(hist["Close"].dropna().iloc[-1])
+        return yfinance_mcp.last_close(symbol)
     except Exception as e:
         logger.debug("Price fetch failed for %s: %s", symbol, e)
         return None
 
 
-async def _snapshot_fx_to_usd() -> dict[str, float]:
-    async def one(sym: str) -> tuple[str, float | None]:
-        val = await asyncio.to_thread(_thread_last_close, sym)
-        return sym, val
+async def _snapshot_fx_to_usd(currencies: Any = ("EUR", "GBP", "JPY")) -> dict[str, float]:
+    """USD per 1 unit of each currency (live, cached, static fallback)."""
+    from src.fx import usd_per_unit
 
-    pairs = [("EURUSD=X", "EURUSD"), ("GBPUSD=X", "GBPUSD"), ("USDJPY=X", "USDJPY")]
-    out: dict[str, float] = {}
-    results = await asyncio.gather(*[one(sym) for sym, _ in pairs])
-    defaults = {"EURUSD": 1.08, "GBPUSD": 1.27, "USDJPY": 150.0}
-    for (sym, key), (_s, val) in zip(pairs, results):
-        out[key] = float(val) if val is not None else defaults[key]
-    return out
+    return await usd_per_unit(currencies)
 
 
 @retry(
@@ -362,6 +344,9 @@ async def _fetch_prices(positions: list[dict]) -> tuple[dict[str, float], list[s
 
     fetched_map: dict[str, float | None]
     try:
+        from src.mcp import yfinance_mcp as _yfm
+
+        await asyncio.to_thread(_yfm.prefetch_closes, tickers, "1y")
         fetched_map = await _fetch_with_retry(tickers)
     except Exception as e:
         logger.debug("yfinance retry wrapper failed: %s", e)
@@ -523,13 +508,25 @@ async def _compute_benchmark(
     portfolio_return = performance.total_return_pct
     symbol = _benchmark_ticker(benchmark_name)
     end = datetime.now(timezone.utc)
-    start = oldest_purchase_date or end
-
-    bench_pct = await asyncio.to_thread(_period_return_pct, symbol, start, end)
-    used_default = False
-    if bench_pct is None:
-        bench_pct = DEFAULT_BENCHMARK_RETURN_PCT
-        used_default = True
+    # Without purchase dates there is no "same period" to compare over — and a
+    # made-up benchmark figure would produce a fake "you beat the S&P" claim.
+    bench_pct = (
+        await asyncio.to_thread(_period_return_pct, symbol, oldest_purchase_date, end)
+        if oldest_purchase_date is not None and oldest_purchase_date < end - timedelta(days=1)
+        else None
+    )
+    used_default = bench_pct is None
+    if used_default:
+        # 0 / 0 is the "not computed" sentinel: digest, UI and observations skip it.
+        return (
+            BenchmarkComparison(
+                benchmark=benchmark_name,
+                portfolio_return_pct=round(portfolio_return, 2),
+                benchmark_return_pct=0.0,
+                alpha_pct=0.0,
+            ),
+            True,
+        )
 
     alpha = portfolio_return - bench_pct
 
@@ -557,75 +554,96 @@ def _default_observations() -> list[Observation]:
     ]
 
 
+def _holding_rows(
+    positions: list[dict[str, Any]], prices_local: dict[str, float], fx: dict[str, float],
+) -> list[dict[str, Any]]:
+    """Per-holding table rows (USD values) sorted by weight — feeds the UI holdings card."""
+    total = sum(float(p.get("current_value") or 0) for p in positions) or 1.0
+    rows: list[dict[str, Any]] = []
+    for p in positions:
+        t = str(p.get("ticker") or "")
+        qty = float(p.get("quantity") or 0)
+        cur = str(p.get("currency") or "USD").upper()
+        avg = float(p.get("avg_cost") or 0)
+        px = float(prices_local.get(t, avg))
+        value = float(p.get("current_value") or 0)
+        cost_usd = qty * _close_usd_for_currency(avg, cur, fx)
+        rows.append({
+            "ticker": t,
+            "quantity": qty,
+            "currency": cur,
+            "avg_cost": round(avg, 4),
+            "price": round(px, 4),
+            "value_usd": round(value, 2),
+            "cost_usd": round(cost_usd, 2),
+            "weight_pct": round(value / total * 100, 2),
+            "pnl_usd": round(value - cost_usd, 2),
+            "pnl_pct": round((value / cost_usd - 1) * 100, 2) if cost_usd > 0 else None,
+        })
+    rows.sort(key=lambda r: r["value_usd"], reverse=True)
+    return rows
+
+
 async def _generate_observations(
     user: dict,
     concentration: ConcentrationRisk,
     performance: Performance,
     benchmark: BenchmarkComparison,
-    llm: LLMClient,
+    llm: LLMClient | None = None,  # kept for signature compatibility; rules are deterministic
 ) -> list[Observation]:
-    system = (
-        "You are a plain-language financial health analyst for a wealth management app. "
-        "Your audience is a novice investor. Rules:\n"
-        "- Maximum 4 observations\n"
-        "- Surface the 1–2 things that matter most — not every metric\n"
-        "- Use plain language. No jargon without explanation.\n"
-        "- For concentration risk top_position_pct > 40%: always include a warning observation\n"
-        "- Tailor to risk_profile: conservative users → weight yield and capital preservation\n"
-        "- Each observation must reference specific numbers from the data\n"
-        '- Return ONLY valid JSON array: [{"severity":"info|warning|critical","text":"..."}] — no markdown.'
-    )
-    payload = {
-        "user_summary": {
-            "risk_profile": user.get("risk_profile"),
-            "age": user.get("age"),
-            "base_currency": user.get("base_currency"),
-        },
-        "concentration": concentration.model_dump(),
-        "performance": performance.model_dump(),
-        "benchmark": benchmark.model_dump(),
-    }
-    user_msg = json.dumps(payload, ensure_ascii=False)
+    """Rule-based, number-grounded observations (the synthesis step adds the prose).
 
-    try:
-        raw = await llm.complete(
-            [{"role": "system", "content": system}, {"role": "user", "content": user_msg}],
-            response_model=_ObservationList,
-            temperature=0.3,
-            max_tokens=900,
-        )
-        if not isinstance(raw, _ObservationList):
-            raise TypeError("LLM returned non-_ObservationList response")
-        out = raw.observations[:4]
-        if concentration.top_position_pct > 40 and not any(
-            "concentrat" in o.text.lower() or "nvda" in o.text.lower() for o in out
-        ):
-            out.insert(
-                0,
-                Observation(
-                    severity="warning",
-                    text=(
-                        f"Roughly {concentration.top_position_pct:.1f}% of your portfolio sits in one "
-                        "holding — well above the 40% threshold many planners treat as elevated single-stock risk."
-                    ),
-                ),
-            )
-        return out[:4] if out else _default_observations()
-    except Exception:
-        logger.exception("Observation LLM failed; using defaults")
-        defaults = _default_observations()
-        if concentration.top_position_pct > 40:
-            defaults.insert(
-                0,
-                Observation(
-                    severity="warning",
-                    text=(
-                        f"About {concentration.top_position_pct:.1f}% of portfolio value is in your largest position — "
-                        "consider trimming or hedging if that exceeds your comfort zone."
-                    ),
-                ),
-            )
-        return defaults[:4]
+    Deterministic by design: no LLM latency / rate-limit exposure on the critical
+    path, and identical inputs always yield identical flags.
+    """
+    out: list[Observation] = []
+    profile = str(user.get("risk_profile") or "moderate").lower()
+    top = float(concentration.top_position_pct or 0)
+    top3 = float(concentration.top_3_positions_pct or 0)
+    tr = float(performance.total_return_pct or 0)
+    ann = float(performance.annualized_return_pct or 0)
+    alpha = float(benchmark.alpha_pct or 0)
+    bname = benchmark.benchmark or "the benchmark"
+
+    if top > 40:
+        out.append(Observation(severity="critical" if top > 60 else "warning", text=(
+            f"About {top:.1f}% of your portfolio is in a single holding — well above the ~20–25% many "
+            "planners treat as a comfortable single-stock limit."
+        )))
+    elif top3 > 70:
+        out.append(Observation(severity="warning", text=(
+            f"Your top 3 holdings make up {top3:.1f}% of the portfolio, so a few names drive most of the outcome."
+        )))
+    else:
+        out.append(Observation(severity="info", text=(
+            f"Diversification looks reasonable: the largest position is {top:.1f}% and the top 3 are {top3:.1f}%."
+        )))
+
+    if tr < 0:
+        out.append(Observation(severity="warning", text=(
+            f"The portfolio is down {abs(tr):.1f}% versus what you paid ({ann:+.1f}% a year annualised)."
+        )))
+    else:
+        out.append(Observation(severity="info", text=(
+            f"The portfolio is up {tr:.1f}% on cost, about {ann:+.1f}% a year annualised."
+        )))
+
+    if alpha <= -5:
+        out.append(Observation(severity="warning", text=(
+            f"Over the same period {bname} returned {benchmark.benchmark_return_pct:+.1f}%, so you trailed it by "
+            f"{abs(alpha):.1f} percentage points — a low-cost index fund would have done better."
+        )))
+    elif alpha >= 5:
+        out.append(Observation(severity="info", text=(
+            f"You beat {bname} ({benchmark.benchmark_return_pct:+.1f}%) by {alpha:.1f} percentage points over the same period."
+        )))
+
+    if profile == "conservative" and top > 25:
+        out.append(Observation(severity="warning", text=(
+            "For a conservative profile, a single position above 25% adds more volatility than usual — "
+            "consider whether bonds or broad funds should carry more of the weight."
+        )))
+    return out[:4] or _default_observations()
 
 
 class PortfolioHealthAgent:
@@ -642,6 +660,11 @@ class PortfolioHealthAgent:
         if self._agno_react_checked:
             return self._agno_react
         self._agno_react_checked = True
+        from src.llm.agno_model import agent_tool_loops_enabled
+
+        if not agent_tool_loops_enabled():
+            self._agno_react = None
+            return None
         model = get_agno_model()
         if model is None:
             self._agno_react = None
@@ -722,8 +745,9 @@ class PortfolioHealthAgent:
         user: dict,
         intent: str = "",
         query: str = "",
+        sub_intent: str | None = None,
     ) -> PortfolioHealthResult:
-        react = self._ensure_agno_react()
+        react = self._ensure_agno_react() if sub_intent is None else None
         if react is not None:
             try:
                 ctx = self._build_user_context(user, intent, query)
@@ -733,16 +757,17 @@ class PortfolioHealthAgent:
                     return parsed
             except Exception as e:
                 logger.error("Portfolio Agno react error: %s", e)
-        return await self._run_legacy(user, intent, query)
+        return await self._run_legacy(user, intent, query, sub_intent=sub_intent)
 
     async def _run_legacy(
         self,
         user: dict,
         intent: str = "",
         query: str = "",
+        sub_intent: str | None = None,
     ) -> PortfolioHealthResult:
-        """Sub-intent dispatcher used when no API key is configured or structured Agno output failed."""
-        sub = self._detect_sub_intent(intent, query)
+        """Sub-intent dispatcher (deterministic, numbers computed from live market data)."""
+        sub = sub_intent or self._detect_sub_intent(intent, query)
         if sub == "concentration_only":
             return await self._concentration_analysis(user)
         if sub == "performance_only":
@@ -762,7 +787,7 @@ class PortfolioHealthAgent:
             if not profile.positions:
                 return build_guidance_response(user)
 
-            fx = await _snapshot_fx_to_usd()
+            fx = await _snapshot_fx_to_usd({str(p.get('currency') or 'USD') for p in profile.positions})
             prices_local, price_warnings = await _fetch_prices(profile.positions)
 
             positions_with_values: list[dict[str, Any]] = []
@@ -812,8 +837,10 @@ class PortfolioHealthAgent:
                     Observation(
                         severity="info",
                         text=(
-                            f"Benchmark total return was unavailable live; using "
-                            f"{DEFAULT_BENCHMARK_RETURN_PCT}% as a placeholder for comparison."
+                            f"Benchmark comparison unavailable — {benchmark_name}'s return over your holding "
+                            "period couldn't be computed (add purchase dates to positions to enable it)."
+                            if not oldest else
+                            f"Benchmark comparison unavailable — {benchmark_name} price history couldn't be fetched right now."
                         ),
                     ),
                 )
@@ -858,6 +885,7 @@ class PortfolioHealthAgent:
                     "sector_exposure": sector_payload,
                     "dividend_analysis": dividend_payload,
                     "geographic_exposure": geo_payload,
+                    "holdings": _holding_rows(positions_with_values, prices_local, fx),
                 },
             )
         except Exception:
@@ -875,8 +903,8 @@ class PortfolioHealthAgent:
                 benchmark_comparison=BenchmarkComparison(
                     benchmark="S&P 500",
                     portfolio_return_pct=0.0,
-                    benchmark_return_pct=DEFAULT_BENCHMARK_RETURN_PCT,
-                    alpha_pct=-DEFAULT_BENCHMARK_RETURN_PCT,
+                    benchmark_return_pct=0.0,
+                    alpha_pct=0.0,
                 ),
                 observations=_default_observations(),
                 disclaimer=DISCLAIMER,
@@ -891,7 +919,7 @@ class PortfolioHealthAgent:
     ) -> tuple[list[dict[str, Any]], dict[str, float], dict[str, float], list[str]]:
         """Common prep: live prices + FX + per-position USD values + warnings."""
         profile = _parse_profile(user)
-        fx = await _snapshot_fx_to_usd()
+        fx = await _snapshot_fx_to_usd({str(p.get('currency') or 'USD') for p in profile.positions})
         prices_local, warnings = await _fetch_prices(profile.positions)
 
         rows: list[dict[str, Any]] = []
@@ -1082,14 +1110,18 @@ class PortfolioHealthAgent:
         targets = [(n, s) for n, s in targets if not (s in seen or seen.add(s))]
 
         end = datetime.now(timezone.utc)
-        start = oldest or end
-        results = await asyncio.gather(*(
-            asyncio.to_thread(_period_return_pct, sym, start, end) for _, sym in targets
-        ))
+        if oldest is not None and oldest < end - timedelta(days=1):
+            results = await asyncio.gather(*(
+                asyncio.to_thread(_period_return_pct, sym, oldest, end) for _, sym in targets
+            ))
+        else:
+            results = [None] * len(targets)
 
         comparisons = []
         for (name, sym), bench_pct in zip(targets, results):
-            rate = bench_pct if bench_pct is not None else DEFAULT_BENCHMARK_RETURN_PCT
+            if bench_pct is None:
+                continue  # never compare against an invented benchmark figure
+            rate = bench_pct
             comparisons.append({
                 "name": name,
                 "symbol": sym,
@@ -1112,6 +1144,29 @@ class PortfolioHealthAgent:
                     f"(portfolio {c['portfolio_return_pct']:+.2f}% vs {c['benchmark_return_pct']:+.2f}%)."
                 ),
             ))
+
+        if not comparisons:
+            observations.append(Observation(
+                severity="info",
+                text=(
+                    "Benchmark comparison unavailable — "
+                    + ("add purchase dates to your positions so returns can be compared over the same period."
+                       if oldest is None else "benchmark price history couldn't be fetched right now.")
+                ),
+            ))
+            return PortfolioHealthResult(
+                concentration_risk=_compute_concentration(rows),
+                performance=performance,
+                benchmark_comparison=BenchmarkComparison(
+                    benchmark=preferred, portfolio_return_pct=round(performance.total_return_pct, 2),
+                    benchmark_return_pct=0.0, alpha_pct=0.0,
+                ),
+                observations=observations,
+                disclaimer=DISCLAIMER,
+                build_guidance=None,
+                sub_intent="benchmark_comparison",
+                extras={"comparisons": []},
+            )
 
         primary = comparisons[0]
         return PortfolioHealthResult(

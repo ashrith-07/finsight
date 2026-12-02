@@ -7,7 +7,7 @@
   "kyc": {"status": "verified"},
   "risk_profile": "moderate",
   "positions": [
-    {"ticker": "NVDA", "exchange": "NASDAQ", "quantity": 180, "avg_cost": 218.40, "currency": "USD", "purchased_at": "2023-04-12"},
+    {"ticker": "NVDA", "exchange": "NASDAQ", "quantity": 180, "avg_cost": 26.70,  "currency": "USD", "purchased_at": "2023-04-12"},
     {"ticker": "VTI",  "exchange": "NYSE",   "quantity": 25,  "avg_cost": 218.50, "currency": "USD", "purchased_at": "2023-07-04"},
     {"ticker": "VXUS", "exchange": "NASDAQ", "quantity": 30,  "avg_cost": 56.10,  "currency": "USD", "purchased_at": "2023-09-01"},
     {"ticker": "BND",  "exchange": "NASDAQ", "quantity": 20,  "avg_cost": 72.30,  "currency": "USD", "purchased_at": "2024-01-15"},

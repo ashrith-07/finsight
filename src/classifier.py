@@ -54,6 +54,12 @@ AGENT_TAXONOMY: dict[str, str] = {
     "general_query": (
         "educational, conversational, definitions, greetings"
     ),
+    "financial_news": (
+        "news headlines, market sentiment, economic calendar (Fed, CPI, jobs, earnings dates)"
+    ),
+    "report_generator": (
+        "user explicitly asks to generate / export / download a report or PDF"
+    ),
 }
 
 _ENTITY_VOCABULARY_TEXT = """
@@ -110,7 +116,7 @@ def _build_system_message(inp: ClassifierInput) -> str:
 Respond with ONLY valid JSON — no prose, no markdown fences, no code blocks. Schema:
 {{
   "intent": "string describing the user's intent",
-  "agent": "one of the 10 valid agent strings listed above",
+  "agent": "one of the valid agent strings listed above",
   "entities": {{ ...only Entity fields that are clearly present... }},
   "safety_verdict": "clean or a short category label for logging",
   "confidence": 0.0
@@ -269,22 +275,83 @@ _TICKER_STOPLIST = frozenset({
     "FOR", "GO", "GET", "HE", "HI", "IF", "IN", "IS", "IT", "ME", "MY", "NO",
     "OF", "ON", "OR", "PE", "SO", "TO", "UP", "US", "VS", "WE", "BUY", "SELL",
     "OWN", "SEE", "NOW", "HOW", "WHO", "WHY", "OUT", "ALL", "ANY", "FED",
-    "USD", "EUR", "GBP", "JPY", "CPI", "VAR", "MA", "ETF", "PDF", "MD",
-    "SPY", "QQQ",  # left out of *fallback* extraction so they don't override portfolio queries
+    "USD", "EUR", "GBP", "JPY", "INR", "CPI", "VAR", "MA", "ETF", "ETFS", "PDF", "MD",
+    "CEO", "CFO", "IPO", "USA", "UK", "EU", "GDP", "EPS", "YTD", "ATH", "API", "OK",
+    "PM", "DCA", "ROI", "IRA", "APR", "APY", "NAV", "FIRE", "SEC", "FOMC", "AND",
+    "THE", "WHAT", "WILL", "CAN", "DID", "HAS", "WAS", "ARE", "NEWS", "RISK", "TAX",
+    "S", "P", "Q", "Y", "TODAY", "MY", "LLC", "INC", "AUM", "FX", "KYC", "AML",
 })
 
+# Common company / fund names → tickers so "price of apple" works without an LLM.
+_NAME_TO_TICKER: dict[str, str] = {
+    "apple": "AAPL", "microsoft": "MSFT", "nvidia": "NVDA", "tesla": "TSLA",
+    "amazon": "AMZN", "google": "GOOGL", "alphabet": "GOOGL", "meta": "META",
+    "facebook": "META", "netflix": "NFLX", "amd": "AMD", "intel": "INTC",
+    "broadcom": "AVGO", "oracle": "ORCL", "salesforce": "CRM", "adobe": "ADBE",
+    "palantir": "PLTR", "berkshire": "BRK-B", "jpmorgan": "JPM", "jp morgan": "JPM",
+    "visa": "V", "mastercard": "MA", "walmart": "WMT", "costco": "COST",
+    "coca-cola": "KO", "coca cola": "KO", "coke": "KO", "pepsi": "PEP", "pepsico": "PEP",
+    "johnson & johnson": "JNJ", "johnson and johnson": "JNJ", "procter": "PG",
+    "disney": "DIS", "nike": "NKE", "mcdonald's": "MCD", "mcdonalds": "MCD",
+    "exxon": "XOM", "chevron": "CVX", "boeing": "BA", "pfizer": "PFE",
+    "eli lilly": "LLY", "lilly": "LLY", "novo nordisk": "NVO", "asml": "ASML",
+    "tsmc": "TSM", "taiwan semiconductor": "TSM", "samsung": "005930.KS",
+    "toyota": "TM", "sony": "SONY", "alibaba": "BABA", "shopify": "SHOP",
+    "uber": "UBER", "airbnb": "ABNB", "paypal": "PYPL", "coinbase": "COIN",
+    "spotify": "SPOT", "starbucks": "SBUX", "goldman": "GS", "goldman sachs": "GS",
+    "bank of america": "BAC", "wells fargo": "WFC", "micron": "MU", "qualcomm": "QCOM",
+    "s&p 500": "SPY", "s&p500": "SPY", "sp500": "SPY", "nasdaq": "QQQ", "nasdaq 100": "QQQ",
+    "dow jones": "DIA", "the dow": "DIA", "russell 2000": "IWM", "bitcoin": "BTC-USD",
+    "ethereum": "ETH-USD", "gold": "GLD", "silver": "SLV", "oil": "USO", "crude": "USO",
+}
+_NAME_RX = re.compile(
+    r"\b(" + "|".join(re.escape(k) for k in sorted(_NAME_TO_TICKER, key=len, reverse=True)) + r")\b",
+    re.IGNORECASE,
+)
+_DOLLAR_TICKER_RX = re.compile(r"\$([A-Za-z]{1,5})\b")
+_PRONOUN_RX = re.compile(
+    r"\b(it|its|it's|they|them|their|those|these|that\s+(?:stock|company|one|name|ticker)|"
+    r"this\s+(?:stock|company|one)|both|the\s+same|what\s+about)\b",
+    re.IGNORECASE,
+)
 
-def _fallback_extract_tickers(query: str) -> list[str]:
-    """Lightweight ticker extraction for use when the LLM classifier fails."""
+
+def _fallback_extract_tickers(query: str, known: list[str] | None = None) -> list[str]:
+    """Deterministic ticker extraction: UPPERCASE symbols, ``$tsla`` cashtags,
+    company names ("apple" → AAPL) and lowercase mentions of ``known`` holdings."""
+    q = query or ""
     out: list[str] = []
-    seen: set[str] = set()
-    for match in _TICKER_LIKE_RX.finditer(query or ""):
-        tok = match.group(1).upper()
-        if tok in _TICKER_STOPLIST or tok in seen:
+
+    def add(t: str) -> None:
+        t = t.upper()
+        if t and t not in out:
+            out.append(t)
+
+    for m in _DOLLAR_TICKER_RX.finditer(q):
+        add(m.group(1))
+    for match in _TICKER_LIKE_RX.finditer(q):
+        tok = match.group(0).upper()
+        if match.group(1).upper() in _TICKER_STOPLIST:
             continue
-        seen.add(tok)
-        out.append(tok)
+        add(tok)
+    for m in _NAME_RX.finditer(q):
+        add(_NAME_TO_TICKER[m.group(1).lower()])
+    if known:
+        held = {str(k).upper() for k in known}
+        for tok in re.findall(r"[A-Za-z][A-Za-z.\-]{0,9}", q):
+            if tok.upper() in held and tok.upper() not in _TICKER_STOPLIST:
+                add(tok)
     return out
+
+
+def resolve_followup_tickers(query: str, extracted: list[str], last_entities: dict | None) -> list[str]:
+    """Inherit the previous turn's tickers for pronoun follow-ups ("what about its risk?")."""
+    if extracted:
+        return extracted
+    prev = list((last_entities or {}).get("tickers") or [])
+    if prev and _PRONOUN_RX.search(query or ""):
+        return prev
+    return extracted
 
 
 class IntentPreClassifier:
@@ -484,13 +551,24 @@ class IntentPreClassifier:
         return str(clf.classes_[idx]), float(proba[idx])
 
 
+_PRE_SINGLETON: IntentPreClassifier | None = None
+
+
+def _shared_pre_classifier() -> IntentPreClassifier:
+    """Train the TF-IDF pre-classifier once per process (it used to retrain per request)."""
+    global _PRE_SINGLETON
+    if _PRE_SINGLETON is None:
+        _PRE_SINGLETON = IntentPreClassifier()
+    return _PRE_SINGLETON
+
+
 class IntentClassifier:
     AGENT_TAXONOMY = AGENT_TAXONOMY
     FALLBACK_RESULT = FALLBACK_RESULT
 
     def __init__(self, llm: LLMClient) -> None:
         self._llm = llm
-        self._pre = IntentPreClassifier()
+        self._pre = _shared_pre_classifier()
 
     def _build_messages(self, inp: ClassifierInput) -> list[dict[str, str]]:
         messages: list[dict[str, str]] = [
@@ -512,7 +590,31 @@ class IntentClassifier:
         query: str,
         prior_user_turns: list[str] | None = None,
         last_entities: dict | None = None,
+        known_tickers: list[str] | None = None,
     ) -> ClassifierResult:
+        result = await self._classify(query, prior_user_turns, last_entities, known_tickers)
+        # Deterministic ticker enrichment: the fast paths never call an LLM, and
+        # LLMs occasionally drop symbols — merge both and resolve pronouns.
+        det = _fallback_extract_tickers(query, known_tickers)
+        merged = list(result.entities.tickers or [])
+        for t in det:
+            if t not in merged:
+                merged.append(t)
+        merged = resolve_followup_tickers(query, merged, last_entities)
+        if merged != list(result.entities.tickers or []):
+            result = result.model_copy(
+                update={"entities": result.entities.model_copy(update={"tickers": merged})}
+            )
+        return result
+
+    async def _classify(
+        self,
+        query: str,
+        prior_user_turns: list[str] | None = None,
+        last_entities: dict | None = None,
+        known_tickers: list[str] | None = None,
+    ) -> ClassifierResult:
+        _ = known_tickers
         # Bypass kept narrow: only when we're purely deterministic (no risk keywords
         # AND a real LLM is mocked). Otherwise the override is too useful to skip.
         risk_override = _looks_like_risk_query(query)
@@ -652,5 +754,8 @@ async def classify(
     llm: LLMClient,
     prior_user_turns: list[str] | None = None,
     last_entities: dict | None = None,
+    known_tickers: list[str] | None = None,
 ) -> ClassifierResult:
-    return await IntentClassifier(llm).classify(query, prior_user_turns, last_entities)
+    return await IntentClassifier(llm).classify(
+        query, prior_user_turns, last_entities, known_tickers=known_tickers
+    )

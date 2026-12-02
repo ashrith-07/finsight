@@ -90,6 +90,11 @@ class QueryCache:
             self._evict_expired()
             self._cache[key] = (result.model_copy(deep=True), time.monotonic())
 
+    def clear_session(self, session_id: str) -> None:
+        with self._lock:
+            for k in [k for k in self._cache if k[0] == session_id]:
+                del self._cache[k]
+
 
 class AgnoMemoryManager:
     """Long-term, cross-session user facts via Agno's ``MemoryManager``.
@@ -210,7 +215,7 @@ class AgnoMemoryManager:
         if not memories:
             return ""
         lines: list[str] = []
-        for m in memories[:6]:
+        for m in memories[-6:]:  # most recent facts
             s = str(m or "").strip().replace("\n", " ")
             if not s:
                 continue

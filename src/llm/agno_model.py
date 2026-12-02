@@ -1,62 +1,56 @@
 """Agno-native ``Model`` instances for ``Agent`` / ``Team`` (separate from ``LLMClient``).
 
 Imports stay lazy so test runs that only use ``MockLLMClient`` avoid loading Agno model modules.
+Model ids come from :mod:`src.llm.config` (Groq ``gpt-oss`` defaults).
 """
 
 from __future__ import annotations
 
-import os
 from typing import Any, Optional
 
+from src.llm.config import (
+    provider,
+    groq_fast_model,
+    groq_strong_model,
+    has_groq,
+    has_openai,
+    is_reasoning_model,
+    openai_fast_model,
+    openai_strong_model,
+    reasoning_effort,
+)
 
-def _openai_id_default() -> str:
-    return (
-        os.environ.get("LLM_MODEL", "").strip()
-        or os.environ.get("OPENAI_MODEL", "").strip()
-        or "gpt-4o-mini"
-    )
 
+def _groq(model_id: str) -> Any:
+    from agno.models.groq import Groq
 
-def _groq_id_default() -> str:
-    mid = os.environ.get("GROQ_MODEL", "").strip() or os.environ.get("LLM_MODEL", "").strip()
-    if not mid or mid.lower().startswith("gpt"):
-        return "llama-3.1-8b-instant"
-    return mid
+    kw: dict[str, Any] = {"id": model_id, "max_retries": 1, "timeout": 45}
+    if "gpt-oss" in model_id:
+        kw["request_params"] = {"reasoning_effort": reasoning_effort()}
+    if is_reasoning_model(model_id):
+        kw["max_tokens"] = 2048
+    return Groq(**kw)
 
 
 def get_agno_model() -> Optional[Any]:
-    """Agno model for member agents. Priority: OpenAI key → Groq key; ``None`` if neither is set."""
-    if os.environ.get("OPENAI_API_KEY", "").strip():
+    """Agno model for member agents. Priority: Groq key → OpenAI key; ``None`` if neither is set."""
+    if has_groq():
+        return _groq(groq_fast_model())
+    if has_openai():
         from agno.models.openai import OpenAIChat
 
-        return OpenAIChat(id=_openai_id_default())
-    if os.environ.get("GROQ_API_KEY", "").strip():
-        from agno.models.groq import Groq
-
-        return Groq(id=_groq_id_default())
+        return OpenAIChat(id=openai_fast_model())
     return None
 
 
 def get_agno_model_strong() -> Optional[Any]:
-    """Model for ``Team`` coordination; ``None`` when no provider key is configured.
-
-    On Groq we default the team lead to the **same** model as member agents
-    (``GROQ_MODEL`` / ``llama-3.1-8b-instant``). A separate 70B coordinator plus
-    three 8B tool-callers routinely exceeds free-tier TPM and triggers 429s.
-    Set ``GROQ_TEAM_MODEL`` to override the coordinator only (e.g.
-    ``llama-3.3-70b-versatile``) when your quota allows.
-    """
-    if os.environ.get("OPENAI_API_KEY", "").strip():
+    """Model for ``Team`` coordination; ``None`` when no provider key is configured."""
+    if has_groq():
+        return _groq(groq_strong_model())
+    if has_openai():
         from agno.models.openai import OpenAIChat
 
-        return OpenAIChat(id="gpt-4o")
-    if os.environ.get("GROQ_API_KEY", "").strip():
-        from agno.models.groq import Groq
-
-        override = os.environ.get("GROQ_TEAM_MODEL", "").strip()
-        if override and not override.lower().startswith("gpt"):
-            return Groq(id=override)
-        return Groq(id=_groq_id_default())
+        return OpenAIChat(id=openai_strong_model())
     return None
 
 
@@ -68,12 +62,10 @@ def make_agno_model() -> Optional[Any]:
 def agno_allows_structured_output_with_tools() -> bool:
     """Whether Agno may combine ``output_schema`` + ``structured_outputs`` with ``tools``.
 
-    Groq returns HTTP 400: *json mode cannot be combined with tool/function calling*
-    when ``response_format`` is set alongside tools. :func:`get_agno_model` picks
-    OpenAI when ``OPENAI_API_KEY`` is set, otherwise Groq — only the OpenAI path
-    is safe for native structured tool runs.
+    Groq returns HTTP 400 (*json mode cannot be combined with tool/function calling*)
+    when ``response_format`` is set alongside tools — only OpenAI is safe here.
     """
-    return bool(os.environ.get("OPENAI_API_KEY", "").strip())
+    return provider() == "openai"
 
 
 __all__ = [
@@ -82,3 +74,22 @@ __all__ = [
     "get_agno_model_strong",
     "make_agno_model",
 ]
+
+
+def agent_tool_loops_enabled() -> bool:
+    """Whether each specialist agent first runs its own Agno tool-calling loop.
+
+    Off by default for every provider: the deterministic yfinance/numpy pipeline
+    is the source of truth for every number (LLMs must never invent prices or
+    VaR), the synthesis step writes the prose, and five concurrent tool loops
+    blow through free-tier tokens-per-minute in seconds.
+    Opt in with ``FINSIGHT_AGENT_REACT=1``.
+    """
+    import os
+
+    raw = os.environ.get("FINSIGHT_AGENT_REACT", "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return False
